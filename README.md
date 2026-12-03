@@ -28,7 +28,9 @@ account type. Release tags use semver `0.x.y`; the phase numbers in `TODO.md`,
 - **Screens** — Now Playing (big cover + lyrics), Search, Library (playlists and a
   sortable track table), Flow (infinite recommendations with live lyrics), Settings.
 - **From any track** — Track Menu (`m`: favorite, add to playlist, Song Radio, info)
-  and Flow Modes (`f`: My Flow, 7 moods, 10 genres).
+  and Flow Modes (`f`: My Flow, 7 moods, 10 genres). Mood modes play Deezer's editorial
+  playlists and page through them; genre modes page through the genre's own chart, so
+  every mode keeps queuing new tracks.
 - **Search** — instant local matching against your library and playlists, plus
   infinite Deezer pagination (30 results per page, `PageDown` loads more).
 - **Cover art** — 500×500 covers drawn with Unicode sextants (2×3 subpixels per cell,

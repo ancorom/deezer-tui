@@ -16,7 +16,7 @@ use ratatui::prelude::*;
 use rtrb::Consumer;
 use tokio::sync::mpsc;
 
-use crate::api::client::DeezerClient;
+use crate::api::client::{DeezerClient, FlowPage};
 use crate::api::models::{LyricLine, PlaylistData, TrackData};
 use crate::audio::decoder::{
     push_all_cancelable, Decoder, DecoderCommand, StreamTechInfo,
@@ -124,13 +124,19 @@ pub enum BgEvent {
         playlist_id: String,
         tracks: Vec<TrackData>,
     },
-    FlowMoreLoaded(Vec<TrackData>),
-    FlowLoadFailed,
+    FlowMoreLoaded {
+        generation: u64,
+        page: FlowPage,
+    },
+    FlowLoadFailed {
+        generation: u64,
+    },
     TrackRadioLoaded {
         seed_title: String,
         tracks: Vec<TrackData>,
     },
     FlowModeTracksLoaded {
+        generation: u64,
         mode_label: String,
         tracks: Vec<TrackData>,
     },
@@ -160,24 +166,24 @@ pub enum BgEvent {
 }
 
 pub const FLOW_MODES: &[(&str, &str, bool, &str)] = &[
-    ("🎵 My Flow (Персональный бесконечный поток)", "my_flow", false, "standard"),
-    ("🧘 Настроение: Chill (Релакс и спокойствие)", "mood_chill", false, "chill"),
-    ("⚡ Настроение: Motivation (Бодрость и энергия)", "mood_motivation", false, "motivation"),
-    ("🎉 Настроение: Party (Вечеринка и драйв)", "mood_party", false, "party"),
-    ("🎯 Настроение: Focus (Концентрация и работа)", "mood_focus", false, "focus"),
-    ("💖 Настроение: Romance (Романтический вечер)", "mood_romance", false, "romance"),
-    ("🌧️ Настроение: Melancholy (Грусть и размышления)", "mood_melancholy", false, "sad"),
-    ("🏃 Настроение: Workout (Спорт и тренировки)", "mood_workout", false, "workout"),
-    ("🎸 Жанр: Rock (Рок-музыка)", "genre_rock", true, "152"),
-    ("🎤 Жанр: Pop (Поп-хиты)", "genre_pop", true, "132"),
-    ("🎧 Жанр: Rap & Hip-Hop (Рэп и хип-хоп)", "genre_rap", true, "116"),
-    ("🎛️ Жанр: Electronic & Dance (Электроника и клуб)", "genre_electronic", true, "113"),
-    ("🤘 Жанр: Metal (Тяжёлый метал)", "genre_metal", true, "464"),
-    ("🎷 Жанр: Jazz & Blues (Джаз и блюз)", "genre_jazz", true, "129"),
-    ("🎻 Жанр: Classical (Классическая музыка)", "genre_classical", true, "98"),
-    ("🌴 Жанр: Reggae (Регги)", "genre_reggae", true, "144"),
-    ("🪕 Жанр: Indie & Alternative (Инди)", "genre_indie", true, "85"),
-    ("🔥 Жанр: Soundtracks (Музыка из кино)", "genre_soundtracks", true, "173"),
+    ("🎵 My Flow (personal endless radio)", "my_flow", false, "standard"),
+    ("🧘 Mood: Chill (relax & unwind)", "mood_chill", false, "chill"),
+    ("⚡ Mood: Motivation (energy & drive)", "mood_motivation", false, "motivation"),
+    ("🎉 Mood: Party (dance & fun)", "mood_party", false, "party"),
+    ("🎯 Mood: Focus (work & study)", "mood_focus", false, "focus"),
+    ("💖 Mood: Romance (love & warmth)", "mood_romance", false, "romance"),
+    ("🌧️ Mood: Melancholy (sad & reflective)", "mood_melancholy", false, "sad"),
+    ("🏋️ Mood: Workout (gym & training)", "mood_workout", false, "workout"),
+    ("🎸 Genre: Rock", "genre_rock", true, "152"),
+    ("🎤 Genre: Pop", "genre_pop", true, "132"),
+    ("🎧 Genre: Rap & Hip-Hop", "genre_rap", true, "116"),
+    ("🎛️ Genre: Electronic & Dance", "genre_electronic", true, "113"),
+    ("🤘 Genre: Metal", "genre_metal", true, "464"),
+    ("🎷 Genre: Jazz & Blues", "genre_jazz", true, "129"),
+    ("🎻 Genre: Classical", "genre_classical", true, "98"),
+    ("🌴 Genre: Reggae", "genre_reggae", true, "144"),
+    ("🪕 Genre: Indie & Alternative", "genre_indie", true, "85"),
+    ("🎬 Genre: Soundtracks (film & TV)", "genre_soundtracks", true, "173"),
 ];
 
 pub struct App {
@@ -223,6 +229,15 @@ pub struct App {
     pub show_flow_mode_modal: bool,
     pub flow_mode_selected: usize,
     pub current_flow_mode_idx: usize,
+    /// Index cursor for the next genre/mood flow page (unused by my_flow).
+    pub flow_page: usize,
+    /// Editorial playlist resolved for the current mood flow.
+    pub flow_mood_playlist: Option<u64>,
+    /// Mood playlist that just drained; skipped when resolving the next one.
+    pub flow_mood_exclude: Option<u64>,
+    /// Bumped on every flow-context switch; stale background results (carrying
+    /// an older `generation`) are dropped instead of leaking into the new flow.
+    pub flow_generation: u64,
     pub toast_message: Option<(String, Instant)>,
 
     // DSP, синхронизация прогресса, защита от гонок и аудиодвижок
@@ -348,6 +363,10 @@ impl App {
             show_flow_mode_modal: false,
             flow_mode_selected: 0,
             current_flow_mode_idx: 0,
+            flow_page: 0,
+            flow_mood_playlist: None,
+            flow_mood_exclude: None,
+            flow_generation: 0,
             toast_message: None,
             persist_config: true,
             cavacore,
@@ -434,7 +453,11 @@ impl App {
         let tx = self.bg_tx.clone();
         let mut client = (*self.client).clone();
         let arl_opt = self.config.effective_arl();
-        let mode_idx = self.current_flow_mode_idx;
+        let mode = FLOW_MODES.get(self.current_flow_mode_idx).copied();
+        let generation = self.flow_generation;
+        let index = self.flow_page;
+        let mood_cached = self.flow_mood_playlist;
+        let mood_excl = self.flow_mood_exclude;
         self.rt.spawn(async move {
             if !client.is_authenticated()
                 && let Some(arl) = arl_opt
@@ -442,27 +465,83 @@ impl App {
             {
                 let _ = client.login_arl(&arl).await;
             }
-            let res = if let Some(mode) = FLOW_MODES.get(mode_idx) {
-                let (_, code, is_genre, param) = *mode;
-                if code == "my_flow" {
-                    client.get_flow().await
-                } else if is_genre {
-                    client.get_genre_flow(param).await
-                } else {
-                    client.get_mood_flow(param).await
+            let res = match mode {
+                Some((_, code, is_genre, param)) if code != "my_flow" && is_genre => {
+                    client.get_genre_flow(param, index).await
                 }
-            } else {
-                client.get_flow().await
+                Some((_, code, _, param)) if code != "my_flow" => {
+                    client
+                        .get_mood_flow(param, mood_cached, mood_excl, index)
+                        .await
+                }
+                _ => client.get_flow().await.map(|tracks| FlowPage {
+                    tracks,
+                    playlist_id: None,
+                    has_more: true,
+                }),
             };
 
-            if let Ok(more) = res
-                && !more.is_empty()
-            {
-                let _ = tx.send(BgEvent::FlowMoreLoaded(more));
-            } else {
-                let _ = tx.send(BgEvent::FlowLoadFailed);
+            match res {
+                Ok(page) => {
+                    let _ = tx.send(BgEvent::FlowMoreLoaded { generation, page });
+                }
+                Err(_) => {
+                    let _ = tx.send(BgEvent::FlowLoadFailed { generation });
+                }
             }
         });
+    }
+
+    /// Merge one flow page into the flow lists and the queue.
+    ///
+    /// Pages carry the flow generation they were requested under; results from
+    /// a previous mode (stale `generation`) are dropped so switching a mood/genre mid
+    /// load never leaks the old mode's tracks into the new flow. When the
+    /// current source drains (`has_more == false`), the cursor rewinds and a
+    /// mood excludes the playlist that just ended, so the next request rotates
+    /// to the next editorial source instead of returning the same first page.
+    fn accept_flow_page(&mut self, generation: u64, page: FlowPage) -> bool {
+        if generation != self.flow_generation {
+            return false;
+        }
+        self.flow_page = self.flow_page.saturating_add(page.tracks.len());
+        if let Some(pid) = page.playlist_id {
+            self.flow_mood_playlist = Some(pid);
+        }
+        if !page.has_more {
+            self.flow_page = 0;
+            if let Some(pid) = page.playlist_id {
+                self.flow_mood_exclude = Some(pid);
+            }
+            self.flow_mood_playlist = None;
+        }
+        let was_stopped_at_end = self.playing_from_flow
+            && self.now_playing.paused
+            && self.queue.remaining() == 0;
+        for t in &page.tracks {
+            if !self
+                .flow_tracks
+                .iter()
+                .any(|existing| existing.track_id == t.track_id)
+            {
+                self.flow_tracks.push(t.clone());
+                self.flow_lyrics.flow.push(FlowRow {
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                });
+            }
+        }
+        if self.playing_from_flow {
+            self.queue.append_tracks(&page.tracks);
+            if was_stopped_at_end
+                && let Some(next_track) = self.queue.next_track()
+            {
+                self.start_track_playback(next_track);
+            } else {
+                self.spawn_prefetch_next();
+            }
+        }
+        true
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -696,20 +775,46 @@ impl App {
         };
         let (label, code, is_genre, param) = *mode;
         self.flow_lyrics.flow_mode_label = label.to_string();
-        self.set_toast(format!("Загрузка Flow: {label}..."));
+        // Switching flow context: drop the pagination cursor and any resolved
+        // playlist so a fresh page-0 request starts, and invalidate in-flight
+        // results of the previous mode.
+        self.flow_generation += 1;
+        let generation = self.flow_generation;
+        self.flow_page = 0;
+        self.flow_mood_playlist = None;
+        self.flow_mood_exclude = None;
+        self.loading_more_flow = false;
+        self.set_toast(format!("Loading flow: {label}"));
 
         let client = Arc::clone(&self.client);
         let bg_tx = self.bg_tx.clone();
         let mode_label = label.to_string();
+        let arl_opt = self.config.effective_arl();
         self.rt.spawn(async move {
+            let mut client = (*client).clone();
+            if !client.is_authenticated()
+                && let Some(arl) = arl_opt
+                && !arl.is_empty()
+            {
+                let _ = client.login_arl(&arl).await;
+            }
             let tracks = if code == "my_flow" {
                 client.get_flow().await.unwrap_or_default()
             } else if is_genre {
-                client.get_genre_flow(param).await.unwrap_or_default()
+                client
+                    .get_genre_flow(param, 0)
+                    .await
+                    .unwrap_or_default()
+                    .tracks
             } else {
-                client.get_mood_flow(param).await.unwrap_or_default()
+                client
+                    .get_mood_flow(param, None, None, 0)
+                    .await
+                    .unwrap_or_default()
+                    .tracks
             };
             let _ = bg_tx.send(BgEvent::FlowModeTracksLoaded {
+                generation,
                 mode_label,
                 tracks,
             });
@@ -1190,38 +1295,19 @@ impl App {
                     self.library.loading = false;
                     self.apply_playlist_tracks(&playlist_id, tracks);
                 }
-                BgEvent::FlowMoreLoaded(more_tracks) => {
+                BgEvent::FlowMoreLoaded { generation, page } => {
                     self.loading_more_flow = false;
-                    let was_stopped_at_end = self.playing_from_flow
-                        && self.now_playing.paused
-                        && self.queue.remaining() == 0;
-                    for t in &more_tracks {
-                        if !self
-                            .flow_tracks
-                            .iter()
-                            .any(|existing| existing.track_id == t.track_id)
-                        {
-                            self.flow_tracks.push(t.clone());
-                            self.flow_lyrics.flow.push(FlowRow {
-                                title: t.title.clone(),
-                                artist: t.artist.clone(),
-                            });
-                        }
-                    }
-                    if self.playing_from_flow {
-                        self.queue.append_tracks(&more_tracks);
-                        if was_stopped_at_end && let Some(next_track) = self.queue.next_track() {
-                            self.start_track_playback(next_track);
-                        } else {
-                            self.spawn_prefetch_next();
-                        }
-                    }
+                    self.accept_flow_page(generation, page);
                 }
-                BgEvent::FlowLoadFailed => {
+                BgEvent::FlowLoadFailed { generation } => {
                     self.loading_more_flow = false;
+                    if generation == self.flow_generation {
+                        self.set_toast("Flow: could not load more tracks");
+                    }
                 }
                 BgEvent::TrackRadioLoaded { seed_title, tracks } => {
                     if !tracks.is_empty() {
+                        self.flow_generation += 1;
                         self.playing_from_flow = false;
                         self.flow_lyrics.flow = tracks
                             .iter()
@@ -1235,12 +1321,19 @@ impl App {
                         if let Some(track) = self.queue.set_queue(tracks, 0) {
                             self.start_track_playback(track);
                         }
-                        self.set_toast(format!("📻 Запущен микс по треку «{seed_title}»"));
+                        self.set_toast(format!("Radio mix started for \"{seed_title}\""));
                     } else {
-                        self.set_toast(format!("Не удалось найти микс для «{seed_title}»"));
+                        self.set_toast(format!("No mix found for \"{seed_title}\""));
                     }
                 }
-                BgEvent::FlowModeTracksLoaded { mode_label, tracks } => {
+                BgEvent::FlowModeTracksLoaded {
+                    generation,
+                    mode_label,
+                    tracks,
+                } => {
+                    if generation != self.flow_generation {
+                        continue;
+                    }
                     if !tracks.is_empty() {
                         self.flow_lyrics.flow_mode_label = mode_label.clone();
                         self.flow_lyrics.flow = tracks
@@ -1256,9 +1349,9 @@ impl App {
                         if let Some(track) = self.queue.set_queue(tracks, 0) {
                             self.start_track_playback(track);
                         }
-                        self.set_toast(format!("✓ Включен поток: {mode_label}"));
+                        self.set_toast(format!("Flow started: {mode_label}"));
                     } else {
-                        self.set_toast(format!("Не удалось загрузить поток: {mode_label}"));
+                        self.set_toast(format!("Could not load flow: {mode_label}"));
                     }
                 }
                 BgEvent::PlaylistModified { message } => {
@@ -2234,7 +2327,7 @@ impl App {
                     let my = inner.y + (inner.height.saturating_sub(mh)) / 2;
                     let m_area = Rect::new(mx, my, mw, mh);
                     (&Modal::new(
-                        " ВЫБОР РЕЖИМА FLOW [Enter: Включить, Esc: Отмена] ",
+                        " FLOW MODE [Enter: start, Esc: cancel] ",
                         rows,
                         self.flow_mode_selected,
                     ))
@@ -2540,7 +2633,7 @@ impl App {
                     self.track_menu_selected = 0;
                     self.show_track_menu = true;
                 } else {
-                    self.set_toast("Нет выбранного трека для меню");
+                    self.set_toast("No track selected for the menu");
                 }
             }
             KeyCode::Char('q') => self.running = false,
@@ -2957,6 +3050,7 @@ impl App {
             }
             2 => {
                 self.playing_from_flow = false;
+                self.flow_generation += 1;
                 if self.search.rows.is_empty() && self.search.query.trim().is_empty() {
                     self.set_search_input_focus(true);
                 } else if !self.search.rows.is_empty()
@@ -2971,6 +3065,7 @@ impl App {
             }
             3 => {
                 self.playing_from_flow = false;
+                self.flow_generation += 1;
                 if self.library.show_choose_modal {
                     let src_pl = self.library.selected_playlist;
                     let src_tr = self.library.selected_track;
@@ -3544,6 +3639,71 @@ mod tests {
         assert!(!app.show_flow_mode_modal);
         assert!(app.flow_lyrics.flow_mode_label.contains("Chill"));
         assert_eq!(app.current_flow_mode_idx, 1);
+    }
+
+    #[test]
+    fn flow_mode_labels_have_no_cyrillic() {
+        assert!(
+            FLOW_MODES
+                .iter()
+                .all(|(label, ..)| !label.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))),
+            "all user-facing flow labels must be English"
+        );
+    }
+
+    #[test]
+    fn flow_mode_switch_resets_pagination_and_generation() {
+        let mut app = App::new();
+        app.active_tab = 4;
+        let gen_before = app.flow_generation;
+        app.flow_page = 150;
+        app.flow_mood_playlist = Some(1_925_105_902);
+        app.flow_mood_exclude = Some(1);
+        app.loading_more_flow = true;
+        app.flow_mode_selected = 1; // Mood: Chill
+
+        app.execute_select_flow_mode();
+
+        assert_eq!(app.flow_generation, gen_before + 1);
+        assert_eq!(app.flow_page, 0);
+        assert!(app.flow_mood_playlist.is_none());
+        assert!(app.flow_mood_exclude.is_none());
+        assert!(!app.loading_more_flow);
+        assert_eq!(app.current_flow_mode_idx, 1);
+    }
+
+    #[test]
+    fn stale_flow_page_is_dropped_and_drained_source_rotates() {
+        let mut app = App::new();
+        app.flow_generation = 2;
+        let page = |id: &str, playlist: Option<u64>, has_more: bool| FlowPage {
+            tracks: vec![TrackData {
+                track_id: id.into(),
+                ..Default::default()
+            }],
+            playlist_id: playlist,
+            has_more,
+        };
+
+        // A page from an older flow mode (generation 1) must not leak into generation 2.
+        assert!(!app.accept_flow_page(1, page("777", None, true)));
+        assert!(app.flow_tracks.is_empty());
+
+        // Fresh page merges and advances the cursor.
+        assert!(app.accept_flow_page(2, page("777", Some(10), true)));
+        assert_eq!(app.flow_tracks.len(), 1);
+        assert_eq!(app.flow_page, 1);
+        assert_eq!(app.flow_mood_playlist, Some(10));
+
+        // Duplicate page adds nothing (dedup still holds).
+        assert!(app.accept_flow_page(2, page("777", Some(10), true)));
+        assert_eq!(app.flow_tracks.len(), 1);
+
+        // Drained playlist: cursor rewinds, id becomes the skip target.
+        assert!(app.accept_flow_page(2, page("778", Some(10), false)));
+        assert_eq!(app.flow_page, 0);
+        assert_eq!(app.flow_mood_exclude, Some(10));
+        assert_eq!(app.flow_mood_playlist, None);
     }
 
     #[test]

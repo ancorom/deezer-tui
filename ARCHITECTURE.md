@@ -49,7 +49,8 @@
         │   └── client.rs           # DeezerClient: login_arl (gw-light getUserData → api_token, sid,
         │                           #   license_token), is_authenticated, session. search,
         │                           #   get_track, get_stream_url (media.deezer.com/v1/get_url),
-        │                           #   get_flow, get_lyrics, get_playlists, playlist ops,
+        │                           #   get_flow, get_mood_flow/get_genre_flow (FlowPage: index-pagination
+        │                           #   + editorial playlists, v2.8), get_lyrics, get_playlists, playlist ops,
         │                           #   get_favorites. cover_big→cover_medium→cover.
         ├── audio/
         │   ├── mod.rs              # pub-экспорт модулей audio.
@@ -91,8 +92,8 @@
             ├── app.rs              # AppShell: 5 вкладок, глобальный player bar + спектр,
             │                       #   event loop (crossterm poll), tokio BgEvent-канал,
             │                       #   playback_seq (Arc<AtomicU64>), session reuse (self.client),
-            │                       #   PlaybackQueue (n/p), spawn_* (fetch_more_flow, prefetch,
-            │                       #   initial_load, search), адаптивный спектр (set_num_bars при ресайзе),
+            │                       #   PlaybackQueue (n/p), spawn_* (fetch_more_flow + flow_generation guard,
+            │                       #   prefetch, initial_load, search), адаптивный спектр (set_num_bars при ресайзе),
             │                       #   Track Menu (m/M), Flow Modes (f/g, FLOW_MODES), Toast (3 с),
             │                       #   бесконечный поиск (30/стр., PageDown, автозагрузка), search_local_tracks.
             │                       #   div_ceil(width/2).clamp(8,160), player row с хоткеями.
@@ -105,8 +106,8 @@
                 ├── library.rs      # Экран 3: двухпанельный фокус (плейлисты | таблица треков),
                 │                   #   LibrarySortBy (Default/Title/Artist/Album, o/r),
                 │                   #   колонка ADDED (▲/▼), CHOOSE PLAYLIST модал (a).
-                ├── flow_lyrics.rs  # Экран 4: бесконечный Flow (автоподгрузка ≤3) + Live Lyrics
-                │                   #   (y toggle), Flow Modes (f/g: moods/genres), обложка
+                ├── flow_lyrics.rs  # Экран 4: бесконечный Flow (автоподгрузка ≤3, пагинация v2.8) + Live Lyrics
+                │                   #   (y toggle), Flow Modes (f/g: EN-лейблы moods/genres), обложка
                 │                   #   до 24 строк (v2.4), разделитель │.
                 ├── settings.rs     # Экран 5: ARL inline (L), quality FLAC/320/128, Show
                                     #   Spectrum, dB Scale. Settings::render (Widget).
@@ -148,6 +149,7 @@
 4. **Очередь воспроизведения `PlaybackQueue` (v2.1).** Глобальная очередь треков: `n`/`p` (и `>`/`<`) листают очередь; `spawn_fetch_more_flow` автоподгружает бесконечный Flow при ≤3 треках, сбрасывая `loading_more_flow` по `BgEvent::FlowLoadFailed` (сетевая ошибка больше не оставляет флаг навсегда). Визуальный список Flow 1:1 с `flow_tracks` (обрезка `.take(15)` убрана); выбор активного трека — по позиции `track_id`, а не по индексу.
 5. **Gapless prefetch (v2.1, `prefetch.rs`).** За ~20 секунд до конца текущего трека `spawn_prefetch_next` скачивает и расшифровывает следующий трек (`DeezerStream::fetch` целиком) в `PrefetchSlot` (`Mutex` — единственный разделяемый мутабельный ресурс; стороны не блокируют друг друга). `fetch_streaming` (пребуфер 256 КБ + фоновая докачка) — только для интерактивного трека.
 6. **Tokio `worker_threads(4)` (v2.2).** Пул расширен 2→4: параллельно живут HTTP-запросы, потоковая докачка, prefetch и декодирование обложек.
+7. **Пагинация Flow-режимов (v2.8, `client.rs` + `app.rs`).** Прежний догрузчик каждый раз запрашивал первую же страницу (`/chart/{genre}/tracks` и `/playlist/{id}/tracks` без `index`) — дедуп отбрасывал всё, и потоки «Mood/Genre» замирали после ~50 треков. Новый контракт `FlowPage { tracks, playlist_id, has_more }`: клиент ходит публичным API `?limit=50&index=N` (для mood — по id редакционного плейлиста Deezer, для genre — по чарту жанра); `App` хранит курсор `flow_page`, кэш выбранного mood-плейлиста и `flow_mood_exclude` (ушедший в конец плейлист пропускается при следующем выборе), а `!has_more` сбрасывает курсор и ротацию. Счётчик `flow_generation` (по аналогии с `playback_seq`) отбрасывает ответы фоновых задач прежнего режима — переключение mood/genre посреди загрузки не затирает новый поток чужими треками. Mood выбирается детерминированно: из топ-8 выдачи `search/playlist` берётся первый плейлист, владелец которого — редактор Deezer (`user.name` содержит «editor»/«deezer»), иначе самый крупный.
 
 ## 4. Спецификация внутреннего API Deezer и криптографии Blowfish
 

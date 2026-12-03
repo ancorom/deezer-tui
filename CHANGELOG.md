@@ -6,6 +6,43 @@
 Публичные релизы нумеруются по semver `0.x.y` (текущий — `0.2.7`): приложение в альфа-стадии.
 Заголовки `v2.x` ниже — внутренние номера фаз разработки (`v2.7` = фаза 16 = релиз `0.2.7`).
 
+## [v2.8] — 2026-11-20 — Flow: пагинация mood/genre-потоков, редакционные плейлисты
+
+### Диагностика
+- Догрузчик «ещё треков» каждый раз запрашивал первую же страницу: `/chart/{genre}/tracks`
+  и `/playlist/{id}/tracks` без `index`. Дедуп по `track_id` отбрасывал весь ответ, флаг
+  `loading_more_flow` сбрасывался — и режимы «Mood»/«Genre» замирали после ~50 треков
+  (бесконечный только My Flow: `radio.getUserRadio` ротирует сам).
+- Mood искался запросом вида `q="Sad Songs Melancholy"` с выбором первого плейлиста —
+  попадал любой user-плейлист «Chillout 2026», а не редакционный поток.
+- Ответы фоновых задач прежнего режима могли прилететь в уже переключённый поток —
+  треки старого mood'а затерли новый.
+- Нет toast'а при ошибке загрузки; в `execute_select_flow_mode` не было преамбулы
+  `login_arl` — «My Flow» при старте молча падал на публичный чарт.
+
+### Исправления
+- `FlowPage { tracks, playlist_id, has_more }` — новый контракт клиентских методов
+  `get_mood_flow(mood, cached, exclude, index)` и `get_genre_flow(genre, index)`;
+  публичный API ходит `?limit=50&index=N` (`public_tracks_page`), у жанра — чарт вглубь,
+  при пустом чарте первая радиостанция жанра, затем глобальный чарт.
+- Mood: из топ-8 `search/playlist` берётся первый плейлист-владелец «…Editor/Deezer…»
+  (`pick_editorial_playlist`), иначе самый крупный по `nb_tracks`; id кэшируется
+  (`flow_mood_playlist`), ушедший в конец плейлист попадает в `flow_mood_exclude`
+  и при следующем выборе пропускается — лента ротится по редакционным источникам.
+- `App`: курсор `flow_page`, счётчик поколений `flow_generation` (по аналогии с
+  `playback_seq`) — ответы задач прежнего режима отбрасываются (`accept_flow_page`),
+  генератор снимается при переключении режима, треке-миксе и Enter в Search/Library.
+  Пустая (но успешная) страница не считается ошибкой — она даёт ротацию источника.
+- Toast'ы и лейблы Flow переведены на английский: модалка « FLOW MODE [Enter: start,
+  Esc: cancel] », «Loading flow: …», «Flow started: …», «Flow: could not load more
+  tracks», «Radio mix started for "…"» (единственные русские строки были в Flow-секции).
+- Тесты: `pick_editorial_playlist_prefers_editor_then_busiest_and_skips_exclude`,
+  `mood_query_maps_aliases_and_stable_ids`, `flow_mode_labels_have_no_cyrillic`,
+  `flow_mode_switch_resets_pagination_and_generation`,
+  `stale_flow_page_is_dropped_and_drained_source_rotates`. Живая проверка (tmux,
+  stderr в обход): Mood Chill 50 → 95 треков, Genre Pop 50 → 100 (пагинация чарта),
+  переключение режима сбрасывает очередь до свежих 50.
+
 ## [v2.8] — 2026-11-20 — Спектр: шкала Absolute с dB-окном и пресет отклика
 
 ### Шкала Absolute

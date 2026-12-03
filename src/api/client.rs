@@ -19,6 +19,16 @@ const DEEZER_URL: &str = "https://www.deezer.com";
 const MEDIA_URL: &str = "https://media.deezer.com/v1/get_url";
 const PUBLIC_API_URL: &str = "https://api.deezer.com";
 
+/// One page of an endless genre/mood flow.
+#[derive(Debug, Clone, Default)]
+pub struct FlowPage {
+    pub tracks: Vec<TrackData>,
+    /// Editorial Deezer playlist the page came from (mood flows only).
+    pub playlist_id: Option<u64>,
+    /// `true` when the source may hold more items beyond this page.
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub api_token: String,
@@ -662,87 +672,187 @@ impl DeezerClient {
         self.get_public_chart().await
     }
 
-    pub async fn get_mood_flow(&self, mood_id: &str) -> Result<Vec<TrackData>, DeezerError> {
-        let query = match mood_id {
-            "chill" => "Chill Out Relax",
-            "motivation" => "Motivation Energy",
-            "party" => "Party Dance",
-            "focus" => "Focus Study",
-            "romance" => "Romance Acoustic Love",
-            "sad" | "melancholy" => "Sad Songs Melancholy",
-            "workout" => "Workout Gym Fitness",
+    /// Stable mood id -> human-readable term for playlist search.
+    fn mood_query(mood_id: &str) -> &str {
+        match mood_id {
+            "chill" => "Chill",
+            "motivation" => "Motivation",
+            "party" => "Party",
+            "focus" => "Focus",
+            "romance" => "Romance",
+            "sad" | "melancholy" => "Sad",
+            "workout" => "Workout",
             other => other,
-        };
+        }
+    }
 
-        // Ищем кураторские плейлисты Deezer для этого настроения
+    /// Picks an editorial Deezer playlist among `search/playlist` candidates.
+    /// Editorial owners are named like "Rudy - Deezer Moods Editor"; when none
+    /// matches, the candidate with the most tracks wins. `exclude` skips the
+    /// playlist that just ran dry so the next page rotates to a new source.
+    fn pick_editorial_playlist(cands: &[serde_json::Value], exclude: Option<u64>) -> Option<u64> {
+        let id_of = |p: &serde_json::Value| p.get("id").and_then(|v| v.as_u64());
+        let usable = |p: &serde_json::Value| {
+            id_of(p).is_some_and(|id| Some(id) != exclude)
+        };
+        let is_editorial = |p: &serde_json::Value| {
+            p.get("user")
+                .and_then(|u| u.get("name"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| {
+                    let n = n.to_lowercase();
+                    n.contains("editor") || n.contains("deezer")
+                })
+        };
+        cands
+            .iter()
+            .filter(|p| usable(p))
+            .find(|p| is_editorial(p))
+            .and_then(id_of)
+            .or_else(|| {
+                cands
+                    .iter()
+                    .filter(|p| usable(p))
+                    .max_by_key(|p| p.get("nb_tracks").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .and_then(id_of)
+            })
+    }
+
+    /// Fetches one public-API page of tracks with index pagination
+    /// (`?limit=50&index=N`). The second tuple element is `false` once the
+    /// endpoint returns a short (or empty) page, i.e. the source is drained.
+    async fn public_tracks_page(
+        &self,
+        path: &str,
+        index: usize,
+    ) -> Result<(Vec<TrackData>, bool), DeezerError> {
+        let url = format!("{PUBLIC_API_URL}/{path}?limit=50&index={index}");
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| DeezerError::Http(e.to_string()))?;
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| DeezerError::Http(e.to_string()))?;
+        let arr = body
+            .get("data")
+            .and_then(|d| d.as_array())
+            .ok_or_else(|| DeezerError::Api(format!("Missing 'data' in {path} response")))?;
+        let count = arr.len();
+        Ok((Self::parse_public_tracks(arr), count >= 50))
+    }
+
+    /// Endless "flow" for a Deezer mood backed by official editorial playlists.
+    ///
+    /// `cached_playlist_id` reuses the playlist resolved earlier (so repeated
+    /// "load more" walks down the same playlist via `index` instead of
+    /// re-fetching its first page forever), `exclude_playlist_id` skips the
+    /// playlist that just drained.
+    pub async fn get_mood_flow(
+        &self,
+        mood_id: &str,
+        cached_playlist_id: Option<u64>,
+        exclude_playlist_id: Option<u64>,
+        index: usize,
+    ) -> Result<FlowPage, DeezerError> {
+        if let Some(id) = cached_playlist_id {
+            let (tracks, has_more) =
+                self.public_tracks_page(&format!("playlist/{id}/tracks"), index)
+                    .await?;
+            return Ok(FlowPage {
+                tracks,
+                playlist_id: Some(id),
+                has_more,
+            });
+        }
+
+        let query = Self::mood_query(mood_id);
         if let Ok(resp) = self
             .http
             .get(format!("{PUBLIC_API_URL}/search/playlist"))
-            .query(&[("q", query), ("limit", "3")])
+            .query(&[("q", query), ("limit", "8")])
             .send()
             .await
             && let Ok(json) = resp.json::<serde_json::Value>().await
-            && let Some(pl_arr) = json.get("data").and_then(|d| d.as_array())
+            && let Some(arr) = json.get("data").and_then(|d| d.as_array())
+            && let Some(pid) = Self::pick_editorial_playlist(arr, exclude_playlist_id)
         {
-            for pl in pl_arr {
-                if let Some(pl_id) = pl.get("id").and_then(|v| v.as_u64()) {
-                    let tracks_url = format!("{PUBLIC_API_URL}/playlist/{pl_id}/tracks?limit=50");
-                    if let Ok(t_resp) = self.http.get(&tracks_url).send().await
-                        && let Ok(t_json) = t_resp.json::<serde_json::Value>().await
-                        && let Some(arr) = t_json.get("data").and_then(|d| d.as_array())
-                    {
-                        let parsed = Self::parse_public_tracks(arr);
-                        if !parsed.is_empty() {
-                            return Ok(parsed);
-                        }
-                    }
-                }
+            let (tracks, has_more) =
+                self.public_tracks_page(&format!("playlist/{pid}/tracks"), index)
+                    .await?;
+            if !tracks.is_empty() {
+                return Ok(FlowPage {
+                    tracks,
+                    playlist_id: Some(pid),
+                    has_more,
+                });
             }
         }
 
-        // Прямой поиск треков по настроению
+        // Fallback: plain track search by mood word.
         if let Ok(results) = self.search_public(query).await
             && !results.data.is_empty()
         {
-            return Ok(results.data);
+            return Ok(FlowPage {
+                tracks: results.data,
+                playlist_id: None,
+                has_more: false,
+            });
         }
 
-        self.get_public_chart().await
+        let tracks = self.get_public_chart().await?;
+        Ok(FlowPage {
+            tracks,
+            ..Default::default()
+        })
     }
 
-    pub async fn get_genre_flow(&self, genre_id: &str) -> Result<Vec<TrackData>, DeezerError> {
-        // Шаг 1: Топ-чарт именно этого жанра (напр. 98 -> Classical, 152 -> Rock)
-        let chart_url = format!("{PUBLIC_API_URL}/chart/{genre_id}/tracks?limit=50");
-        if let Ok(resp) = self.http.get(&chart_url).send().await
-            && let Ok(json) = resp.json::<serde_json::Value>().await
-            && let Some(arr) = json.get("data").and_then(|d| d.as_array())
+    /// Endless "flow" for a Deezer genre: the genre's own chart walked page by
+    /// page via `index`, then its first radio station, then the global chart.
+    pub async fn get_genre_flow(
+        &self,
+        genre_id: &str,
+        index: usize,
+    ) -> Result<FlowPage, DeezerError> {
+        if let Ok((tracks, has_more)) =
+            self.public_tracks_page(&format!("chart/{genre_id}/tracks"), index)
+                .await
+            && !tracks.is_empty()
         {
-            let parsed = Self::parse_public_tracks(arr);
-            if !parsed.is_empty() {
-                return Ok(parsed);
-            }
+            return Ok(FlowPage {
+                tracks,
+                playlist_id: None,
+                has_more,
+            });
         }
 
-        // Шаг 2: Тематические радиостанции жанра
-        let radios_url = format!("{PUBLIC_API_URL}/genre/{genre_id}/radios");
-        if let Ok(resp) = self.http.get(&radios_url).send().await
-            && let Ok(json) = resp.json::<serde_json::Value>().await
-            && let Some(first_radio) = json.get("data").and_then(|d| d.get(0))
-            && let Some(radio_id) = first_radio.get("id").and_then(|v| v.as_u64())
-        {
-            let tracks_url = format!("{PUBLIC_API_URL}/radio/{radio_id}/tracks?limit=50");
-            if let Ok(t_resp) = self.http.get(&tracks_url).send().await
-                && let Ok(t_json) = t_resp.json::<serde_json::Value>().await
-                && let Some(arr) = t_json.get("data").and_then(|d| d.as_array())
+        if index == 0 {
+            let radios_url = format!("{PUBLIC_API_URL}/genre/{genre_id}/radios");
+            if let Ok(resp) = self.http.get(&radios_url).send().await
+                && let Ok(json) = resp.json::<serde_json::Value>().await
+                && let Some(first_radio) = json.get("data").and_then(|d| d.get(0))
+                && let Some(radio_id) = first_radio.get("id").and_then(|v| v.as_u64())
+                && let Ok((tracks, has_more)) = self
+                    .public_tracks_page(&format!("radio/{radio_id}/tracks"), index)
+                    .await
+                && !tracks.is_empty()
             {
-                let parsed = Self::parse_public_tracks(arr);
-                if !parsed.is_empty() {
-                    return Ok(parsed);
-                }
+                return Ok(FlowPage {
+                    tracks,
+                    playlist_id: None,
+                    has_more,
+                });
             }
         }
 
-        self.get_public_chart().await
+        let tracks = self.get_public_chart().await?;
+        Ok(FlowPage {
+            tracks,
+            ..Default::default()
+        })
     }
 
     pub async fn get_lyrics(&self, track_id: &str) -> Result<Lyrics, DeezerError> {
@@ -873,6 +983,51 @@ mod tests {
     fn test_new_client() {
         let client = DeezerClient::new().expect("new client");
         assert!(!client.is_authenticated());
+    }
+
+    #[test]
+    fn pick_editorial_playlist_prefers_editor_then_busiest_and_skips_exclude() {
+        let mk = |id: u64, name: &str, tracks: u64| {
+            serde_json::json!({
+                "id": id, "user": { "name": name }, "nb_tracks": tracks,
+            })
+        };
+        let cands = vec![
+            mk(10, "Random User", 500),
+            mk(11, "Rudy - Deezer Moods Editor", 50),
+            mk(12, "Laeti - Deezer Pop Editor", 80),
+        ];
+        assert_eq!(
+            DeezerClient::pick_editorial_playlist(&cands, None),
+            Some(11),
+            "first editorial hit wins even when a bigger user playlist ranks higher"
+        );
+        assert_eq!(
+            DeezerClient::pick_editorial_playlist(&cands, Some(11)),
+            Some(12),
+            "the playlist that just ran dry is skipped"
+        );
+
+        let plain = vec![mk(20, "Fan Curated", 30), mk(21, "My Mix", 120)];
+        assert_eq!(
+            DeezerClient::pick_editorial_playlist(&plain, None),
+            Some(21),
+            "no editorial owner -> pick the busiest playlist"
+        );
+        assert_eq!(DeezerClient::pick_editorial_playlist(&plain, Some(21)), Some(20));
+        assert_eq!(DeezerClient::pick_editorial_playlist(&[], Some(1)), None);
+    }
+
+    #[test]
+    fn mood_query_maps_aliases_and_stable_ids() {
+        assert_eq!(DeezerClient::mood_query("chill"), "Chill");
+        assert_eq!(DeezerClient::mood_query("sad"), "Sad");
+        assert_eq!(
+            DeezerClient::mood_query("melancholy"),
+            "Sad",
+            "the internal id is 'melancholy' but Deezer knows the 'Sad' shelf"
+        );
+        assert_eq!(DeezerClient::mood_query("workout"), "Workout");
     }
 
     #[test]

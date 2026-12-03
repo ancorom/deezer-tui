@@ -232,11 +232,48 @@ v2.3 Phase 12 (релиз) применена — спектр в полном �
 - [x] Гейт: `cargo build` без warning'ов + `cargo test` **135/135** +
       `cargo clippy --all-targets -- -D warnings` exit 0.
 
+## v2.8 Phase 19 — Flow: пагинация mood/genre-потоков [x]
+- [x] Диагностика: догрузчик повторял первую страницу (`/chart/{genre}/tracks`,
+      `/playlist/{id}/tracks` без `index`) → дедуп отбрасывал всё → режимы Mood/Genre
+      замирали после ~50 треков; mood искался хаком `q="Sad Songs Melancholy"` с выбором
+      первого плейлиста (любой user-плейлист); ответы задач прежнего режима затирали
+      новый поток; `execute_select_flow_mode` без `login_arl` («My Flow» при старте
+      молча падал на публичный чарт).
+- [x] `src/api/client.rs`: `FlowPage { tracks, playlist_id, has_more }`;
+      `public_tracks_page(path, index)` (`?limit=50&index=N`);
+      `get_genre_flow(genre_id, index)` — чарт жанра вглубь, при пустом и `index==0`
+      первая радиостанция `/genre/{id}/radios`, затем глобальный чарт;
+      `get_mood_flow(mood, cached, exclude, index)` — кэш плейлиста → `search/playlist`
+      с `pick_editorial_playlist` (владелец «editor»/«deezer», иначе max `nb_tracks`) →
+      фолбэки на трековый поиск и глобальный чарт; `mood_query` — стабильные слова
+      (в т. ч. `melancholy→Sad`).
+- [x] `src/ui/app.rs`: курсор `flow_page`, кэш `flow_mood_playlist` + ротация через
+      `flow_mood_exclude`, счётчик поколений `flow_generation` (аналог `playback_seq`);
+      `accept_flow_page(gen, page)` — устаревшие ответы отбрасываются, `!has_more`
+      сбрасывает курсор и исключает ушедший плейлист; ген снимается в
+      `execute_select_flow_mode`, `TrackRadioLoaded`, Enter во вкладках Search/Library.
+      Toast'ы: «Flow: could not load more tracks» вместо тихой остановки.
+- [x] Все Flow-строки на английском: `FLOW_MODES` (18 EN-лейблов), модалка
+      « FLOW MODE [Enter: start, Esc: cancel] », toast'ы старта/ошибки/микса.
+- [x] Тесты: `pick_editorial_playlist_prefers_editor_then_busiest_and_skips_exclude`,
+      `mood_query_maps_aliases_and_stable_ids` (client); `flow_mode_labels_have_no_cyrillic`,
+      `flow_mode_switch_resets_pagination_and_generation`,
+      `stale_flow_page_is_dropped_and_drained_source_rotates` (app).
+- [x] Живая проверка (tmux `capture-pane -p`, stderr в обход): модалка EN; Mood Chill
+      стартует и догружается 50 → 95; переключение на Genre Pop сбрасывает очередь до
+      свежих 50 и догружает 50 → 100 (глубина чарта). Без ошибок в toast'ах.
+- [x] Гейт: `cargo build` без warning'ов + `cargo test` **140/140** +
+      `cargo clippy --all-targets -- -D warnings` exit 0.
+
 ## Status
+v2.8 Phase 19 (не релиз): Flow-режимы «Mood»/«Genre» починены — индексная пагинация
+публичного API (`FlowPage`), mood через редакционные плейлисты Deezer с ротацией
+(`flow_mood_exclude`), счётчик поколений `flow_generation` против утечки чужих треков,
+EN-лейблы и toast'ы. Живо: Mood 50 → 95, Genre 50 → 100. cargo test **140 passed**, clippy clean.
 v2.8 Phase 18 (не релиз): шкала `Absolute` с регулируемым dB-окном (контраст) и пресет отклика
 `Cava`/`Snappy`; вид пользователя (Absolute + 40 дБ) зафиксирован тегом `spectrum-absolute-40db`
 на коммите `948f2ae`, дефолты кода не изменены. Замер отклика: подъём 7 → 4 кадра (133 → 83 мс),
-падение 363 → 263 мс, адаптация авточувствительности ≈10.5 с → ≈3.3 с; cargo test **135 passed**, clippy clean.
+падение 363 → 263 мс, адаптация авточувствительности ≈10.5 с → ≈3.3 с.
 
 Предыстория: релиз `0.2.7` (альфа) — README на английском, `install.sh`, semver-версия и исправленное сохранение `config.toml`, поверх v2.7 Phase 16 (соседний фильтр выключен по умолчанию, окна 26/32 дБ, удержание опорного пика кадра). Замер фазы 16: плато `FramePeak` 0.82–0.83 → 0.06–0.07, дёрганье (сред |Δ|) 0.031 → 0.024, `Legacy` плато 1.00 → 0.51–0.73.
 
