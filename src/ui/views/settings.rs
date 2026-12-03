@@ -8,7 +8,8 @@
 use ratatui::prelude::*;
 
 use crate::config::AppConfig;
-use crate::dsp::cavacore::{ABS_DB_WINDOW, MONSTERCAT_BASE, SpectrumResponse, SpectrumScale};
+use crate::dsp::cavacore::{MONSTERCAT_BASE, SpectrumResponse, SpectrumScale};
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 
 pub const QUALITY_CODES: [&str; 3] = ["FLAC", "MP3_320", "MP3_128"];
@@ -50,6 +51,8 @@ pub struct Settings {
     pub spectrum_abs_window: f32,
     /// `true` — быстрый отклик полос шкалы `Absolute`, `false` — дефолт cava.
     pub spectrum_fast_response: bool,
+    /// Язык интерфейса.
+    pub language: Language,
 }
 
 impl Default for Settings {
@@ -59,6 +62,8 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const TOTAL_ROWS: usize = 10;
+
     pub fn new() -> Self {
         Self {
             selected_row: 0,
@@ -67,12 +72,13 @@ impl Settings {
             editing_arl: false,
             account_status: String::from("GUEST (30s MP3 Previews)"),
             show_spectrum: true,
-            db_scale: false,
-            spectrum_scale: SpectrumScale::TrackPeak,
+            db_scale: true,
+            spectrum_scale: SpectrumScale::Absolute,
             spectrum_rows: None,
             spectrum_spread: 0.0,
-            spectrum_abs_window: ABS_DB_WINDOW,
+            spectrum_abs_window: 40.0,
             spectrum_fast_response: false,
+            language: Language::En,
         }
     }
 
@@ -94,15 +100,29 @@ impl Settings {
         self.spectrum_spread = cfg.effective_spectrum_spread();
         self.spectrum_abs_window = cfg.effective_spectrum_abs_db_window();
         self.spectrum_fast_response = cfg.effective_spectrum_fast_response();
+        self.language = cfg.language;
 
         self.account_status = if let Some(user) = user_label {
-            format!("CONNECTED as {user} (Deezer HiFi / BF_CBC_STRIPE ready)")
+            match self.language {
+                Language::En => format!("CONNECTED as {user} (Deezer HiFi / BF_CBC_STRIPE ready)"),
+                Language::Ru => format!("ПОДКЛЮЧЕН: {user} (Deezer HiFi / BF_CBC_STRIPE готов)"),
+            }
         } else if let Some(msg) = status_message {
             msg.to_string()
         } else if cfg.effective_arl().is_some() {
-            String::from("ARL configured (verifying session…)")
+            match self.language {
+                Language::En => String::from("ARL configured (verifying session…)"),
+                Language::Ru => String::from("ARL задан (проверка сессии…)"),
+            }
         } else {
-            String::from("GUEST (30s MP3 Previews — paste ARL token for full FLAC)")
+            match self.language {
+                Language::En => {
+                    String::from("GUEST (30s MP3 Previews — paste ARL token for full FLAC)")
+                }
+                Language::Ru => {
+                    String::from("ГОСТЬ (превью 30 сек — вставьте ARL для полного FLAC)")
+                }
+            }
         };
     }
 
@@ -242,10 +262,15 @@ impl Settings {
         format!("\u{25c4} {} \u{25ba}", self.spectrum_response().label())
     }
 
+    pub fn cycle_language(&mut self) -> Language {
+        self.language = self.language.toggle();
+        self.language
+    }
+
     pub fn masked_arl(&self) -> String {
         let trimmed = self.arl_input.trim();
         if trimmed.is_empty() {
-            return String::from("<not set — press Enter to paste ARL cookie>");
+            return String::from(self.language.arl_not_set());
         }
         let chars: Vec<char> = trimmed.chars().collect();
         if chars.len() <= 8 {
@@ -255,6 +280,20 @@ impl Settings {
             let suffix: String = chars[chars.len() - 4..].iter().collect();
             format!("{prefix}••••••••{suffix} ({} chars)", chars.len())
         }
+    }
+
+    fn format_editing_arl(&self, max_w: usize, prefix_len: usize) -> String {
+        let hint = self.language.arl_edit_hint();
+        let reserved = prefix_len + hint.chars().count() + 4;
+        let field_w = max_w.saturating_sub(reserved).max(8);
+        let chars: Vec<char> = self.arl_input.chars().collect();
+        let shown: String = if chars.len() > field_w {
+            let tail: String = chars[chars.len() - (field_w - 1)..].iter().collect();
+            format!("…{tail}")
+        } else {
+            self.arl_input.clone()
+        };
+        format!("{shown}█  {hint}")
     }
 
     fn truncate(text: &str, max_width: usize) -> String {
@@ -286,13 +325,13 @@ impl Widget for &Settings {
         buf.set_string(
             x0,
             y,
-            Settings::truncate("SETTINGS & AUDIO CONFIGURATION", max_w),
+            Settings::truncate(self.language.settings_title(), max_w),
             title_style,
         );
         y += 1;
 
         if y < area.bottom() {
-            let status_line = format!("Account Status: {}", self.account_status);
+            let status_line = format!("{} {}", self.language.account_status_label(), self.account_status);
             buf.set_string(
                 x0,
                 y,
@@ -302,69 +341,138 @@ impl Widget for &Settings {
             y += 2;
         }
 
+        let arl_label = match self.language {
+            Language::En => "Deezer ARL Cookie",
+            Language::Ru => "Токен Deezer ARL",
+        };
         let arl_value = if self.editing_arl {
-            format!("{}█  [Enter: Save & Login | Esc: Cancel]", self.arl_input)
+            self.format_editing_arl(max_w, arl_label.chars().count() + 5)
         } else {
             self.masked_arl()
         };
 
-        let items: [(&str, String, &str); 9] = [
-            (
-                "Preferred Audio Quality",
-                format!("◄ {} ►", self.quality_display_label()),
-                "Use ←/→ or Enter to switch between FLAC 1411, MP3 320, MP3 128",
-            ),
-            (
-                "Deezer ARL Cookie",
-                arl_value,
-                "Press Enter to edit/paste ARL token from browser cookies",
-            ),
-            (
-                "Show Spectrum Analyzer",
-                if self.show_spectrum {
-                    String::from("[ON]")
-                } else {
-                    String::from("[OFF]")
-                },
-                "Toggle real-time Cavacore FFT visualizer (or press [v] anytime)",
-            ),
-            (
-                "Spectrum Logarithmic Scale (dB)",
-                if self.db_scale {
-                    String::from("[ON]")
-                } else {
-                    String::from("[OFF]")
-                },
-                "Legacy scale only: linear amplitude vs 32 dB logarithmic scale",
-            ),
-            (
-                "Spectrum Height Scale",
-                format!("◄ {} ►", self.spectrum_scale.label()),
-                "◄► Track Peak: track loudness reference | Frame Peak: cava-like | 0 dBFS: v2.5",
-            ),
-            (
-                "Spectrum Neighbor Spread",
-                self.spectrum_spread_label(),
-                "◄► OFF (cava-like, bands stay independent) | 3.0 / 2.0 soft | 1.35 legacy plateau",
-            ),
-            (
-                "Spectrum Panel Rows",
-                self.spectrum_rows_label(),
-                "◄► AUTO (4–6 rows) or fixed 4..12 rows for finer visual detail",
-            ),
-            (
-                "Spectrum Peak Contrast (dB Window)",
-                self.spectrum_abs_window_label(),
-                "Absolute scale only: ◄► 30–40 dB tall peaks | 70 dB dense cava default",
-            ),
-            (
-                "Spectrum Response",
-                self.spectrum_response_label(),
-                "Absolute scale only: cava smoothing 0.77 | snappy 0.55 reacts faster",
-            ),
-        ];
+        let (on_s, off_s) = match self.language {
+            Language::En => ("[ON]", "[OFF]"),
+            Language::Ru => ("[ВКЛ]", "[ВЫКЛ]"),
+        };
 
-        for (idx, (label, val, hint)) in items.iter().enumerate() {
+        let items: [(&str, String, &str); Settings::TOTAL_ROWS] = match self.language {
+            Language::En => [
+                (
+                    "Preferred Audio Quality",
+                    format!("◄ {} ►", self.quality_display_label()),
+                    "Use ←/→ or Enter to switch between FLAC 1411, MP3 320, MP3 128",
+                ),
+                (
+                    arl_label,
+                    arl_value,
+                    "Press Enter to edit/paste ARL token from browser cookies",
+                ),
+                (
+                    "Show Spectrum Analyzer",
+                    if self.show_spectrum { on_s.into() } else { off_s.into() },
+                    "Toggle real-time Cavacore FFT visualizer (or press [v] anytime)",
+                ),
+                (
+                    "Spectrum Logarithmic Scale (dB)",
+                    if self.db_scale { on_s.into() } else { off_s.into() },
+                    "Legacy scale only: linear amplitude vs 32 dB logarithmic scale",
+                ),
+                (
+                    "Spectrum Height Scale",
+                    format!("◄ {} ►", self.spectrum_scale.label()),
+                    "◄► Track Peak | Frame Peak | 0 dBFS | Absolute (cava-style dB)",
+                ),
+                (
+                    "Spectrum Neighbor Spread",
+                    self.spectrum_spread_label(),
+                    "◄► OFF (cava-like, bands stay independent) | 3.0 / 2.0 soft | 1.35 legacy plateau",
+                ),
+                (
+                    "Spectrum Panel Rows",
+                    self.spectrum_rows_label(),
+                    "◄► AUTO (4–6 rows) or fixed 4..12 rows for finer visual detail",
+                ),
+                (
+                    "Spectrum Peak Contrast (dB Window)",
+                    self.spectrum_abs_window_label(),
+                    "Absolute scale only: ◄► 30–40 dB tall peaks | 70 dB dense cava default",
+                ),
+                (
+                    "Spectrum Response",
+                    self.spectrum_response_label(),
+                    "Absolute scale only: cava smoothing 0.77 | snappy 0.55 reacts faster",
+                ),
+                (
+                    "Language / Язык",
+                    format!("◄ {} ►", self.language.label()),
+                    "Use ←/→ or Enter to switch UI language (English / Русский)",
+                ),
+            ],
+            Language::Ru => [
+                (
+                    "Качество аудиопотока",
+                    format!("◄ {} ►", self.quality_display_label()),
+                    "←/→ или Enter для выбора между FLAC 1411, MP3 320, MP3 128",
+                ),
+                (
+                    arl_label,
+                    arl_value,
+                    "Нажмите Enter, чтобы вставить ARL-куку из браузера",
+                ),
+                (
+                    "Показывать спектроанализатор",
+                    if self.show_spectrum { on_s.into() } else { off_s.into() },
+                    "Вкл/выкл FFT-анализатор Cavacore (или клавиша [v] в любой момент)",
+                ),
+                (
+                    "Логарифмическая шкала (дБ)",
+                    if self.db_scale { on_s.into() } else { off_s.into() },
+                    "Только для шкалы Legacy: линейная амплитуда или окно 32 дБ",
+                ),
+                (
+                    "Шкала высот спектра",
+                    format!("◄ {} ►", self.spectrum_scale.label()),
+                    "◄► Track Peak | Frame Peak | 0 dBFS | Absolute (в стиле cava)",
+                ),
+                (
+                    "Сглаживание соседних полос",
+                    self.spectrum_spread_label(),
+                    "◄► OFF (независимые полосы как в cava) | 3.0 / 2.0 мягкое | 1.35 плато",
+                ),
+                (
+                    "Высота панели спектра",
+                    self.spectrum_rows_label(),
+                    "◄► AUTO (4–6 строк) или фиксированно 4..12 строк",
+                ),
+                (
+                    "Контраст пиков (окно дБ)",
+                    self.spectrum_abs_window_label(),
+                    "Только для Absolute: ◄► 30–40 дБ яркие пики | 70 дБ плотный cava",
+                ),
+                (
+                    "Отклик спектра",
+                    self.spectrum_response_label(),
+                    "Только для Absolute: сглаживание Cava (0.77) или быстрый Snappy (0.55)",
+                ),
+                (
+                    "Язык / Language",
+                    format!("◄ {} ►", self.language.label()),
+                    "←/→ или Enter для переключения языка (English / Русский)",
+                ),
+            ],
+        };
+
+        let avail_lines = area.bottom().saturating_sub(y) as usize;
+        let visible_items = (avail_lines / 2).max(1);
+        let scroll_offset = if self.selected_row >= visible_items {
+            (self.selected_row + 1 - visible_items).min(items.len().saturating_sub(visible_items))
+        } else {
+            0
+        };
+        let list_top_y = y;
+
+        for (idx, (label, val, hint)) in items.iter().enumerate().skip(scroll_offset) {
             if y >= area.bottom() {
                 break;
             }
@@ -389,6 +497,13 @@ impl Widget for &Settings {
                 );
                 y += 1;
             }
+        }
+
+        if scroll_offset > 0 && w >= 4 {
+            buf.set_string(area.right() - 1, list_top_y, "▲", active_style);
+        }
+        if scroll_offset + visible_items < items.len() && w >= 4 {
+            buf.set_string(area.right() - 1, area.bottom() - 1, "▼", active_style);
         }
     }
 }
@@ -446,25 +561,35 @@ mod tests {
         let screen = Settings::new();
         let terminal = render(&screen, 120, 30);
         assert!(row_has(&terminal, 11, "Spectrum Height Scale"));
-        assert!(row_has(&terminal, 11, "Track peak \u{00b7} 26 dB"));
+        assert!(row_has(&terminal, 11, "Absolute \u{00b7} cava-style dB"));
         assert!(row_has(&terminal, 13, "Spectrum Neighbor Spread"));
         assert!(row_has(&terminal, 13, "OFF \u{00b7} cava"));
         assert!(row_has(&terminal, 15, "Spectrum Panel Rows"));
         assert!(row_has(&terminal, 15, "AUTO (4\u{2013}6)"));
         assert!(row_has(&terminal, 17, "Spectrum Peak Contrast"));
-        assert!(row_has(&terminal, 17, "70 dB"));
+        assert!(row_has(&terminal, 17, "40 dB"));
         assert!(row_has(&terminal, 19, "Spectrum Response"));
         assert!(row_has(&terminal, 19, "Cava smoothing"));
+        assert!(row_has(&terminal, 21, "Language"));
+    }
+
+    #[test]
+    fn scrolls_when_terminal_is_short() {
+        let mut screen = Settings::new();
+        screen.selected_row = 9;
+        let terminal = render(&screen, 100, 14);
+        assert!((3..14).any(|y| row_has(&terminal, y, "Language")));
     }
 
     #[test]
     fn cycles_spectrum_scale_and_panel_rows() {
         let mut screen = Settings::new();
+        assert_eq!(screen.cycle_spectrum_scale(true), SpectrumScale::TrackPeak);
         assert_eq!(screen.cycle_spectrum_scale(true), SpectrumScale::FramePeak);
         assert_eq!(screen.cycle_spectrum_scale(true), SpectrumScale::Legacy);
         assert_eq!(screen.cycle_spectrum_scale(true), SpectrumScale::Absolute);
-        assert_eq!(screen.cycle_spectrum_scale(true), SpectrumScale::TrackPeak);
-        assert_eq!(screen.cycle_spectrum_scale(false), SpectrumScale::Absolute);
+        assert_eq!(screen.cycle_spectrum_scale(false), SpectrumScale::Legacy);
+        assert_eq!(screen.cycle_spectrum_scale(true), SpectrumScale::Absolute);
 
         assert_eq!(screen.cycle_spectrum_spread(true), 3.0);
         assert_eq!(screen.cycle_spectrum_spread(true), 2.0);
@@ -485,12 +610,12 @@ mod tests {
         assert_eq!(screen.cycle_spectrum_rows(true), Some(12));
         assert_eq!(screen.cycle_spectrum_rows(true), None);
 
-        assert_eq!(screen.spectrum_abs_window, ABS_DB_WINDOW);
-        assert_eq!(screen.spectrum_abs_window_label(), "\u{25c4} 70 dB \u{25ba}");
-        assert_eq!(screen.cycle_spectrum_abs_window(true), 90.0);
-        assert_eq!(screen.cycle_spectrum_abs_window(true), 30.0);
+        assert_eq!(screen.spectrum_abs_window, 40.0);
+        assert_eq!(screen.spectrum_abs_window_label(), "\u{25c4} 40 dB \u{25ba}");
+        assert_eq!(screen.cycle_spectrum_abs_window(true), 50.0);
+        assert_eq!(screen.cycle_spectrum_abs_window(false), 40.0);
+        assert_eq!(screen.cycle_spectrum_abs_window(false), 30.0);
         assert_eq!(screen.cycle_spectrum_abs_window(false), 90.0);
-        assert_eq!(screen.cycle_spectrum_abs_window(false), 70.0);
 
         assert_eq!(screen.spectrum_response(), SpectrumResponse::Cava);
         assert_eq!(
@@ -500,6 +625,9 @@ mod tests {
         assert_eq!(screen.cycle_spectrum_response(true), SpectrumResponse::Snappy);
         assert_eq!(screen.spectrum_response_label(), "\u{25c4} Snappy \u{25ba}");
         assert_eq!(screen.cycle_spectrum_response(false), SpectrumResponse::Cava);
+
+        assert_eq!(screen.cycle_language(), Language::Ru);
+        assert_eq!(screen.cycle_language(), Language::En);
     }
 
     #[test]

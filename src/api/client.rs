@@ -4,10 +4,12 @@
 
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 
 use reqwest::{cookie::Jar, Client};
 use serde_json::json;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 
 use super::models::{
@@ -41,7 +43,9 @@ pub struct Session {
 pub struct DeezerClient {
     pub(crate) http: Client,
     pub(crate) cookie_jar: Arc<Jar>,
-    pub(crate) session: Option<Session>,
+    pub(crate) session: Arc<RwLock<Option<Session>>>,
+    pub(crate) stored_arl: Arc<RwLock<Option<String>>>,
+    pub(crate) login_lock: Arc<AsyncMutex<()>>,
 }
 
 impl DeezerClient {
@@ -61,7 +65,9 @@ impl DeezerClient {
         Ok(Self {
             http,
             cookie_jar,
-            session: None,
+            session: Arc::new(RwLock::new(None)),
+            stored_arl: Arc::new(RwLock::new(None)),
+            login_lock: Arc::new(AsyncMutex::new(())),
         })
     }
 
@@ -70,18 +76,50 @@ impl DeezerClient {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.session.is_some()
+        self.session.read().ok().is_some_and(|g| g.is_some())
     }
 
-    pub fn session(&self) -> Option<&Session> {
-        self.session.as_ref()
+    pub fn session(&self) -> Option<Session> {
+        self.session.read().ok().and_then(|g| g.clone())
     }
 
-    /// Аутентификация по куке `arl` через `deezer.getUserData`.
+    /// Аутентификация по куке `arl` через `deezer.getUserData` (потокобезопасно, с сериализацией запросов).
     pub async fn login_arl(&mut self, arl: &str) -> Result<Session, DeezerError> {
-        debug!(arl_len = arl.len(), "Authenticating with ARL token");
+        self.login_arl_shared(arl, true).await
+    }
 
-        let cookie = format!("arl={}; Domain=.deezer.com; Path=/", arl.trim());
+    /// Гарантирует активную сессию без повторного логина, если `arl` уже авторизован.
+    pub async fn ensure_authenticated(&self, arl: &str) -> Result<Session, DeezerError> {
+        let trimmed = arl.trim();
+        if let Some(s) = self.session()
+            && self
+                .stored_arl
+                .read()
+                .ok()
+                .is_some_and(|g| g.as_deref() == Some(trimmed))
+        {
+            return Ok(s);
+        }
+        self.login_arl_shared(trimmed, false).await
+    }
+
+    async fn login_arl_shared(&self, arl: &str, force: bool) -> Result<Session, DeezerError> {
+        let _guard = self.login_lock.lock().await;
+        let trimmed = arl.trim();
+        if !force
+            && let Some(s) = self.session()
+            && self
+                .stored_arl
+                .read()
+                .ok()
+                .is_some_and(|g| g.as_deref() == Some(trimmed))
+        {
+            return Ok(s);
+        }
+
+        debug!(arl_len = trimmed.len(), "Authenticating with ARL token");
+
+        let cookie = format!("arl={trimmed}; Domain=.deezer.com; Path=/");
         if let Ok(base_url) = DEEZER_URL.parse() {
             self.cookie_jar.add_cookie_str(&cookie, &base_url);
         }
@@ -110,8 +148,11 @@ impl DeezerClient {
             .map_err(|e| DeezerError::Api(format!("Failed to parse user data: {e}")))?;
 
         if user_data.user.user_id == "0" || user_data.api_token.is_empty() {
+            if let Ok(mut g) = self.session.write() {
+                *g = None;
+            }
             return Err(DeezerError::Auth(
-                "ARL-токен недействителен или устарел (USER_ID == 0)".into(),
+                "Invalid or expired ARL token (USER_ID == 0)".into(),
             ));
         }
 
@@ -122,21 +163,25 @@ impl DeezerClient {
             user_name: user_data.user.user_name,
         };
 
-        self.session = Some(session.clone());
+        if let Ok(mut g) = self.session.write() {
+            *g = Some(session.clone());
+        }
+        if let Ok(mut g) = self.stored_arl.write() {
+            *g = Some(trimmed.to_string());
+        }
         Ok(session)
     }
 
-    fn api_token(&self) -> Result<&str, DeezerError> {
-        self.session
-            .as_ref()
-            .map(|s| s.api_token.as_str())
+    fn api_token(&self) -> Result<String, DeezerError> {
+        self.session()
+            .map(|s| s.api_token)
             .ok_or_else(|| DeezerError::Auth("Not authenticated".into()))
     }
 
-    async fn gw_call(
+    async fn gw_call_once(
         &self,
         method: &str,
-        params: serde_json::Value,
+        params: &serde_json::Value,
     ) -> Result<serde_json::Value, DeezerError> {
         let api_token = self.api_token()?;
         let url =
@@ -145,7 +190,7 @@ impl DeezerClient {
         let resp = self
             .http
             .post(&url)
-            .json(&params)
+            .json(params)
             .send()
             .await
             .map_err(|e| DeezerError::Http(e.to_string()))?;
@@ -165,6 +210,26 @@ impl DeezerClient {
         body.get("results")
             .cloned()
             .ok_or_else(|| DeezerError::Api("Missing 'results' in response".into()))
+    }
+
+    async fn gw_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, DeezerError> {
+        match self.gw_call_once(method, &params).await {
+            Ok(v) => Ok(v),
+            Err(DeezerError::Api(ref msg)) if msg.contains("VALID_TOKEN_REQUIRED") => {
+                let arl_opt = self.stored_arl.read().ok().and_then(|g| g.clone());
+                if let Some(arl) = arl_opt {
+                    warn!(method, "gw_call: CSRF token expired, refreshing session");
+                    self.login_arl_shared(&arl, true).await?;
+                    return self.gw_call_once(method, &params).await;
+                }
+                Err(DeezerError::Api(msg.clone()))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn gw_call_void(
@@ -414,26 +479,51 @@ impl DeezerClient {
 
     pub async fn get_favorites(&self) -> Result<Vec<TrackData>, DeezerError> {
         let session = self
-            .session
-            .as_ref()
+            .session()
             .ok_or_else(|| DeezerError::Auth("Not authenticated".into()))?;
 
-        let params = json!({
-            "user_id": session.user_id,
-            "start": 0,
-            "nb": 2000,
-        });
+        const PAGE_SIZE: usize = 1000;
+        let mut start = 0usize;
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
 
-        let results = self.gw_call("favorite_song.getList", params).await?;
-        let data = results.get("data").unwrap_or(&results);
+        loop {
+            let params = json!({
+                "user_id": session.user_id,
+                "start": start,
+                "nb": PAGE_SIZE,
+            });
 
-        serde_json::from_value(data.clone())
-            .map_err(|e| DeezerError::Api(format!("Failed to parse favorites: {e}")))
+            let results = self.gw_call("favorite_song.getList", params).await?;
+            let total = results.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let data = results.get("data").unwrap_or(&results);
+
+            let page: Vec<TrackData> = serde_json::from_value(data.clone())
+                .map_err(|e| DeezerError::Api(format!("Failed to parse favorites: {e}")))?;
+            let page_len = page.len();
+
+            for t in page {
+                if seen.insert(t.track_id.clone()) {
+                    all.push(t);
+                }
+            }
+
+            start += page_len;
+            if page_len < PAGE_SIZE || (total > 0 && start >= total) || start >= 20_000 {
+                break;
+            }
+        }
+
+        Ok(all)
     }
 
     pub async fn add_favorite(&self, song_id: &str) -> Result<(), DeezerError> {
         let params = json!({ "SNG_ID": song_id });
-        self.gw_call_void("favorite_song.add", params).await
+        match self.gw_call_void("favorite_song.add", params).await {
+            Ok(()) => Ok(()),
+            Err(DeezerError::Api(ref msg)) if msg.contains("ERROR_DATA_EXISTS") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn remove_favorite(&self, song_id: &str) -> Result<(), DeezerError> {
@@ -443,8 +533,7 @@ impl DeezerClient {
 
     pub async fn get_playlists(&self) -> Result<Vec<PlaylistData>, DeezerError> {
         let session = self
-            .session
-            .as_ref()
+            .session()
             .ok_or_else(|| DeezerError::Auth("Not authenticated".into()))?;
 
         let mut collected: Vec<PlaylistData> = Vec::new();
@@ -456,6 +545,16 @@ impl DeezerClient {
             "nb": 2000,
         });
 
+        let is_loved_playlist = |item: &serde_json::Value| -> bool {
+            item.get("is_loved_track")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || item
+                    .get("TYPE")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("loved"))
+        };
+
         if let Ok(results) = self.gw_call("deezer.pageProfile", params).await
             && let Some(arr) = results
                 .get("TAB")
@@ -465,6 +564,9 @@ impl DeezerClient {
                 .and_then(|d| d.as_array())
         {
             for item in arr {
+                if is_loved_playlist(item) {
+                    continue;
+                }
                 if let Ok(pl) = serde_json::from_value::<PlaylistData>(item.clone())
                     && !pl.playlist_id.is_empty()
                     && !pl.playlist_title.is_empty()
@@ -484,6 +586,9 @@ impl DeezerClient {
             && let Some(arr) = body.get("data").and_then(|d| d.as_array())
         {
             for item in arr {
+                if is_loved_playlist(item) {
+                    continue;
+                }
                 if let Ok(pl) = serde_json::from_value::<PlaylistData>(item.clone())
                     && !pl.playlist_id.is_empty()
                     && !pl.playlist_title.is_empty()
@@ -497,24 +602,60 @@ impl DeezerClient {
         Ok(collected)
     }
 
+    /// Resolves a real Deezer `SNG_ID` when a fallback/placeholder track carries `"0"` or empty id.
+    pub async fn resolve_track_id(&self, track: &TrackData) -> Option<String> {
+        if !track.track_id.is_empty() && track.track_id != "0" {
+            return Some(track.track_id.clone());
+        }
+        let q = format!("track:\"{}\" artist:\"{}\"", track.title, track.artist);
+        if let Ok(res) = self.search_public_paged(&q, 0, 5).await
+            && let Some(first) = res.data.first()
+            && !first.track_id.is_empty()
+            && first.track_id != "0"
+        {
+            return Some(first.track_id.clone());
+        }
+        None
+    }
+
 
     /// Загружает треки выбранного плейлиста:
-    /// - в авторизованном режиме вызывает `playlist.getSongs` через `gw-light.php`;
+    /// - в авторизованном режиме вызывает `playlist.getSongs` через `gw-light.php` с пагинацией;
     /// - в гостевом режиме (или как fallback) вызывает публичный `https://api.deezer.com/playlist/{id}/tracks`.
     pub async fn get_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<TrackData>, DeezerError> {
         if self.is_authenticated() {
-            let params = json!({
-                "playlist_id": playlist_id,
-                "start": 0,
-                "nb": 2000,
-            });
-            if let Ok(results) = self.gw_call("playlist.getSongs", params).await {
+            const PAGE_SIZE: usize = 1000;
+            let mut start = 0usize;
+            let mut all = Vec::new();
+            let mut seen = HashSet::new();
+
+            loop {
+                let params = json!({
+                    "playlist_id": playlist_id,
+                    "start": start,
+                    "nb": PAGE_SIZE,
+                });
+                let Ok(results) = self.gw_call("playlist.getSongs", params).await else {
+                    break;
+                };
+                let total = results.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let data = results.get("data").unwrap_or(&results);
-                if let Ok(tracks) = serde_json::from_value::<Vec<TrackData>>(data.clone())
-                    && !tracks.is_empty()
-                {
-                    return Ok(tracks);
+                let Ok(page) = serde_json::from_value::<Vec<TrackData>>(data.clone()) else {
+                    break;
+                };
+                let page_len = page.len();
+                for t in page {
+                    if seen.insert(t.track_id.clone()) {
+                        all.push(t);
+                    }
                 }
+                start += page_len;
+                if page_len < PAGE_SIZE || (total > 0 && start >= total) || start >= 10_000 {
+                    break;
+                }
+            }
+            if !all.is_empty() {
+                return Ok(all);
             }
         }
 
@@ -553,8 +694,7 @@ impl DeezerClient {
 
     pub async fn create_playlist(&self, title: &str) -> Result<String, DeezerError> {
         let session = self
-            .session
-            .as_ref()
+            .session()
             .ok_or_else(|| DeezerError::Auth("Not authenticated".into()))?;
 
         let params = json!({
@@ -601,8 +741,7 @@ impl DeezerClient {
             return self.get_public_chart().await;
         }
         let session = self
-            .session
-            .as_ref()
+            .session()
             .ok_or_else(|| DeezerError::Auth("Not authenticated".into()))?;
 
         let params = json!({ "user_id": session.user_id });
@@ -857,8 +996,7 @@ impl DeezerClient {
 
     pub async fn get_lyrics(&self, track_id: &str) -> Result<Lyrics, DeezerError> {
         let session = self
-            .session
-            .as_ref()
+            .session()
             .ok_or_else(|| DeezerError::Auth("Not authenticated".into()))?;
 
         let params = json!({
@@ -915,8 +1053,7 @@ impl DeezerClient {
         quality: AudioQuality,
     ) -> Result<(String, AudioQuality), DeezerError> {
         let session = self
-            .session
-            .as_ref()
+            .session()
             .ok_or_else(|| DeezerError::Auth("Not authenticated".into()))?;
 
         let track_token = track

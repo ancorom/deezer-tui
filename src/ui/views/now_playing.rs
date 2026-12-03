@@ -7,6 +7,7 @@
 use ratatui::prelude::*;
 
 use crate::api::models::LyricLine;
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 use crate::ui::widgets::{CoverArt, Spectrum};
 
@@ -21,6 +22,9 @@ pub struct NowPlaying {
     pub lyrics: Vec<LyricLine>,
     pub position_ms: u64,
     pub show_lyrics: bool,
+    pub is_favorite: bool,
+    pub queue_pos: Option<(usize, usize)>,
+    pub language: Language,
 }
 
 impl Default for NowPlaying {
@@ -50,6 +54,9 @@ impl NowPlaying {
             lyrics: Vec::new(),
             position_ms: 0,
             show_lyrics: true,
+            is_favorite: false,
+            queue_pos: None,
+            language: Language::En,
         }
     }
 
@@ -123,7 +130,11 @@ impl NowPlaying {
         buf.set_string(
             area.x,
             area.y,
-            "NOW PLAYING".chars().take(area.width as usize).collect::<String>(),
+            self.language
+                .np_header()
+                .chars()
+                .take(area.width as usize)
+                .collect::<String>(),
             header_style,
         );
 
@@ -134,7 +145,7 @@ impl NowPlaying {
         }
 
         // Вычисляем пропорциональный размер квадратной обложки (2x1 символа на пиксель)
-        let max_cover_h = body_h.saturating_sub(5).clamp(4, 40);
+        let max_cover_h = body_h.saturating_sub(7).clamp(4, 40);
         let max_cover_w = (area.width.saturating_sub(2) / 2).clamp(2, 40);
         let cover_h = max_cover_h.min(max_cover_w);
         let cover_w = (cover_h * 2).min(area.width);
@@ -147,10 +158,10 @@ impl NowPlaying {
             }
             cursor_y += cover_h + 1;
         } else if let Some(ref cover_art) = self.cover {
-            let ch = body_h.clamp(1, 4);
+            let ch = body_h.clamp(1, 3);
             let cw = (ch * 2).min(area.width).max(1);
-            cover_art.render(Rect::new(area.x, area.y, cw, ch), buf);
-            cursor_y = area.y + ch;
+            cover_art.render(Rect::new(area.x, body_y, cw, ch), buf);
+            cursor_y = body_y + ch;
         }
 
         let max_w = area.width.saturating_sub(1) as usize;
@@ -158,8 +169,10 @@ impl NowPlaying {
             return;
         }
 
+        let fav_prefix = if self.is_favorite { "♥ " } else { "" };
+        let title_display = format!("{fav_prefix}{}", self.track);
         // Название трека (с переносом на 2 строки, если длинное)
-        for line in Self::wrap_text(&self.track, max_w).into_iter().take(2) {
+        for line in Self::wrap_text(&title_display, max_w).into_iter().take(2) {
             if cursor_y >= area.bottom() {
                 break;
             }
@@ -177,16 +190,23 @@ impl NowPlaying {
         }
 
         if cursor_y < area.bottom() {
-            let badge_line: String = self.badge.chars().take(max_w).collect();
+            let queue_str = match self.queue_pos {
+                Some((idx, total)) if total > 0 => format!("  [{idx}/{total}]"),
+                _ => String::new(),
+            };
+            let badge_full = format!("{}{queue_str}", self.badge);
+            let badge_line: String = badge_full.chars().take(max_w).collect();
             buf.set_string(area.x, cursor_y, &badge_line, dim_style);
-            cursor_y += 2;
+            cursor_y += if area.bottom().saturating_sub(cursor_y) > 3 { 2 } else { 1 };
         }
 
-        if cursor_y < area.bottom() {
-            let lyr_state = if self.show_lyrics { "ON" } else { "OFF" };
-            let hints = format!("[y] Lyrics: {lyr_state}   [m] Track Menu   [i] Track Info   [v] Spectrum");
-            let truncated: String = hints.chars().take(max_w).collect();
-            buf.set_string(area.x, cursor_y, &truncated, dim_style);
+        let hints = self.language.np_hints(self.show_lyrics);
+        for line in Self::wrap_text(&hints, max_w).into_iter().take(2) {
+            if cursor_y >= area.bottom() {
+                break;
+            }
+            buf.set_string(area.x, cursor_y, &line, dim_style);
+            cursor_y += 1;
         }
     }
 
@@ -210,7 +230,7 @@ impl NowPlaying {
             return;
         }
 
-        let hdr: String = "LYRICS [Y to Hide]".chars().take(text_w).collect();
+        let hdr: String = self.language.lyrics_header().chars().take(text_w).collect();
         buf.set_string(text_x, area.y, &hdr, header_style);
 
         let list_start = area.y + 1;
@@ -220,7 +240,7 @@ impl NowPlaying {
         }
 
         if self.lyrics.is_empty() {
-            let msg = "No synchronized lyrics for this track (press [y] to hide panel)";
+            let msg = self.language.no_lyrics_np();
             for (idx, line) in Self::wrap_text(msg, text_w).into_iter().enumerate() {
                 let y = list_start + idx as u16;
                 if y >= area.bottom() {
@@ -232,14 +252,21 @@ impl NowPlaying {
         }
 
         let active = self.active_lyric_index();
-        let scroll_offset = if active >= visible_rows / 2 {
-            active.saturating_sub(visible_rows / 3)
-        } else {
-            0
-        };
+        // Flatten wrapped lines with item indices so scroll accounts for wrapping.
+        let mut flat: Vec<(usize, String)> = Vec::new();
+        let mut active_end_row = 0usize;
+        for (i, lyric) in self.lyrics.iter().enumerate() {
+            for wrapped in Self::wrap_text(&lyric.line, text_w) {
+                flat.push((i, wrapped));
+                if i == active {
+                    active_end_row = flat.len();
+                }
+            }
+        }
+        let target_anchor = (visible_rows * 2 / 3).max(1);
+        let scroll_rows = active_end_row.saturating_sub(target_anchor);
 
-        let mut y = list_start;
-        for (i, lyric) in self.lyrics.iter().enumerate().skip(scroll_offset) {
+        for (y, (i, wrapped)) in (list_start..).zip(flat.into_iter().skip(scroll_rows)) {
             if y >= area.bottom() {
                 break;
             }
@@ -254,19 +281,13 @@ impl NowPlaying {
                 Style::default().fg(theme::color_from_hex(theme::TEXT_PRIMARY))
             };
 
-            for wrapped in Self::wrap_text(&lyric.line, text_w) {
-                if y >= area.bottom() {
-                    break;
-                }
-                let text = if i == active {
-                    let pad = text_w.saturating_sub(wrapped.chars().count());
-                    format!("{wrapped}{}", " ".repeat(pad))
-                } else {
-                    wrapped
-                };
-                buf.set_string(text_x, y, &text, style);
-                y += 1;
-            }
+            let text = if i == active {
+                let pad = text_w.saturating_sub(wrapped.chars().count());
+                format!("{wrapped}{}", " ".repeat(pad))
+            } else {
+                wrapped
+            };
+            buf.set_string(text_x, y, &text, style);
         }
     }
 }

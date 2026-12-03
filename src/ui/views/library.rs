@@ -6,6 +6,7 @@
 
 use ratatui::prelude::*;
 
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 use crate::ui::views::search::{MiniPlayer, SearchRow};
 use crate::ui::widgets::Modal;
@@ -68,6 +69,7 @@ pub struct Library {
     pub loading: bool,
     pub show_choose_modal: bool,
     pub player: MiniPlayer,
+    pub language: Language,
 }
 
 impl Default for Library {
@@ -127,6 +129,7 @@ impl Library {
             loading: false,
             show_choose_modal: false,
             player: MiniPlayer::default(),
+            language: Language::En,
         }
     }
 
@@ -159,31 +162,53 @@ impl Widget for &Library {
             return;
         }
 
-        let body_end = area.bottom();
-        if body_end > area.y + 1 {
-            let y = area.y;
-            if y < body_end {
-                self.draw_title(buf, area, y);
-            }
+        self.draw_title(buf, area, area.y);
 
-            let tree_start = area.y + 1;
-            let max_tree = if h >= 22 { 5 } else { 3 };
-            let tree_rows = self.playlists.len().clamp(1, max_tree) as u16;
-            let tree_end = tree_start + tree_rows;
-            if tree_start < tree_end {
-                self.draw_playlist_tree(buf, area, tree_start, tree_end);
-            }
+        // Leave 1 bottom row for compact Library action/sort hints when height allows.
+        let show_hint_bar = h >= 6;
+        let body_start = area.y + 1;
+        let body_end = if show_hint_bar {
+            area.bottom().saturating_sub(1)
+        } else {
+            area.bottom()
+        };
 
-            let choose_y = tree_end;
-            if choose_y < body_end {
-                self.draw_choose_button(buf, area, choose_y);
-            }
+        if body_start < body_end {
+            if w >= 68 {
+                let left_w = (w / 4).clamp(22, 28);
+                let left_area = Rect::new(area.x, body_start, left_w, body_end - body_start);
+                let sep_x = area.x + left_w;
+                let dim_style = Style::default().fg(theme::color_from_hex(theme::TEXT_SECONDARY));
+                for ry in body_start..body_end {
+                    buf.set_string(sep_x, ry, "│", dim_style);
+                }
+                let right_x = sep_x + 1;
+                let right_w = w.saturating_sub(left_w + 1);
+                let right_area = Rect::new(right_x, body_start, right_w, body_end - body_start);
 
-            let table_start = tree_end + 1;
-            let table_end = body_end;
-            if table_start < table_end {
-                self.draw_track_table(buf, area, table_start, table_end, w);
+                self.draw_playlist_pane(buf, left_area);
+                if right_w > 0 {
+                    self.draw_track_table(
+                        buf,
+                        right_area,
+                        right_area.y,
+                        right_area.bottom(),
+                        right_area.width,
+                    );
+                }
+            } else {
+                let max_tree = if h >= 18 { 4 } else { 3 };
+                let tree_rows = self.playlists.len().clamp(1, max_tree) as u16;
+                let tree_end = (body_start + tree_rows).min(body_end);
+                self.draw_playlist_tree(buf, area, body_start, tree_end);
+                if tree_end < body_end {
+                    self.draw_track_table(buf, area, tree_end, body_end, w);
+                }
             }
+        }
+
+        if show_hint_bar {
+            self.draw_hints_bar(buf, area, area.bottom() - 1);
         }
 
         if self.show_choose_modal {
@@ -198,14 +223,27 @@ impl Library {
     }
 
     fn draw_choose_modal(&self, buf: &mut Buffer, area: Rect, w: u16, h: u16) {
-        let modal_w = 34.min(w).max(3);
-        let modal_h = 8.min(h).max(3);
-        let modal_x = area.x + (w - modal_w) / 2;
-        let modal_y = area.y + (h - modal_h) / 2;
+        let modal_w = 48.min(w).max(3);
+        let modal_h = (self.playlists.len() as u16 + 3).clamp(6, h.saturating_sub(2).max(3));
+        let modal_x = area.x + (w.saturating_sub(modal_w)) / 2;
+        let modal_y = area.y + (h.saturating_sub(modal_h)) / 2;
         let modal_area = Rect::new(modal_x, modal_y, modal_w, modal_h);
-        let titles: Vec<String> = self.playlists.iter().map(|p| p.title.clone()).collect();
+        let titles: Vec<String> = self
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                format!(
+                    "{}. {} ({})",
+                    i + 1,
+                    p.title,
+                    p.tracks.len().max(p.num_tracks as usize)
+                )
+            })
+            .collect();
         let selected = self.modal_selected.min(titles.len().saturating_sub(1));
-        (&Modal::new("CHOOSE PLAYLIST", titles, selected)).render(modal_area, buf);
+        (&Modal::new(self.language.choose_playlist_title(), titles, selected))
+            .render(modal_area, buf);
     }
 
     fn draw_title(&self, buf: &mut Buffer, area: Rect, y: u16) {
@@ -213,31 +251,66 @@ impl Library {
             .fg(theme::color_from_hex(theme::GRAD_END))
             .bold();
         let focus_str = match self.focus {
-            LibraryFocus::Playlists => "Playlists",
-            LibraryFocus::Tracks => "Tracks",
+            LibraryFocus::Playlists => self.language.focus_playlists(),
+            LibraryFocus::Tracks => self.language.focus_tracks(),
         };
         let dir_arrow = if self.sort_asc { "▲" } else { "▼" };
-        let full = format!(
-            "LIBRARY • [Focus: {focus_str} | Tab/←/→: Switch] • [Sort [o/r]: {} {dir_arrow}]",
-            self.sort_by.label()
-        );
+        let sort_name = self.language.sort_label(self.sort_by.label());
+        let lib_word = self.language.library_header();
+        let full = match self.language {
+            Language::En => format!(
+                "{lib_word} • [Focus: {focus_str} | Tab/←/→] • [Sort [o/r]: {sort_name} {dir_arrow}]"
+            ),
+            Language::Ru => format!(
+                "{lib_word} • [Фокус: {focus_str} | Tab/←/→] • [Сорт. [o/r]: {sort_name} {dir_arrow}]"
+            ),
+        };
         let title = if area.width >= 48 {
             full.as_str()
         } else {
-            "LIBRARY"
+            lib_word
         };
         buf.set_string(area.x, y, Self::truncate(title, area.width as usize), style);
+    }
+
+    fn draw_playlist_pane(&self, buf: &mut Buffer, area: Rect) {
+        if area.width < 3 || area.height == 0 {
+            return;
+        }
+        let header_style = Style::default()
+            .fg(if self.focus == LibraryFocus::Playlists {
+                theme::color_from_hex(theme::GRAD_START)
+            } else {
+                theme::color_from_hex(theme::TEXT_SECONDARY)
+            })
+            .bold();
+        let total = self.playlists.len();
+        let cur = if total == 0 {
+            0
+        } else {
+            self.selected_playlist.min(total - 1) + 1
+        };
+        let hdr = format!("{} ({cur}/{total})", self.language.playlists_header());
+        buf.set_string(
+            area.x,
+            area.y,
+            Self::truncate(&hdr, area.width.saturating_sub(1) as usize),
+            header_style,
+        );
+        if area.height > 1 {
+            self.draw_playlist_tree(buf, area, area.y + 1, area.bottom());
+        }
     }
 
     fn draw_playlist_tree(&self, buf: &mut Buffer, area: Rect, row_start: u16, row_end: u16) {
         if row_start >= row_end {
             return;
         }
-        if self.loading && row_start < area.bottom() {
+        if self.loading && self.playlists.is_empty() && row_start < area.bottom() {
             buf.set_string(
                 area.x,
                 row_start,
-                "Loading playlists…",
+                self.language.loading_playlists(),
                 Style::default().fg(theme::color_from_hex(theme::TEXT_SECONDARY)),
             );
             return;
@@ -252,6 +325,7 @@ impl Library {
             0
         };
 
+        let avail_w = area.width.saturating_sub(1) as usize;
         for row_idx in 0..max_rows {
             let i = scroll_offset + row_idx;
             let y = row_start + row_idx as u16;
@@ -269,12 +343,8 @@ impl Library {
             } else {
                 " "
             };
-            let label = format!(
-                "{}  {} ({} tracks)",
-                marker,
-                entry.title,
-                entry.tracks.len().max(entry.num_tracks as usize),
-            );
+            let count = entry.tracks.len().max(entry.num_tracks as usize);
+            let label = format!("{marker} {} ({count})", entry.title);
             let style = if selected && self.focus == LibraryFocus::Playlists {
                 Style::default()
                     .fg(theme::color_from_hex(theme::GRAD_START))
@@ -286,29 +356,19 @@ impl Library {
             } else {
                 Style::default().fg(theme::color_from_hex(theme::TEXT_PRIMARY))
             };
-            buf.set_string(
-                area.x,
-                y,
-                Self::truncate(&label, area.width as usize),
-                style,
-            );
+            buf.set_string(area.x, y, Self::truncate(&label, avail_w), style);
         }
     }
 
-    fn draw_choose_button(&self, buf: &mut Buffer, area: Rect, y: u16) {
+    fn draw_hints_bar(&self, buf: &mut Buffer, area: Rect, y: u16) {
         if y >= area.bottom() {
             return;
         }
-        let style = Style::default()
-            .fg(theme::color_from_hex(theme::GRAD_START))
-            .bold();
+        let style = Style::default().fg(theme::color_from_hex(theme::TEXT_SECONDARY));
         buf.set_string(
             area.x,
             y,
-            Self::truncate(
-                "CHOOSE PLAYLIST [a: add to playlist | o: sort column | r: reverse | Enter: play]",
-                area.width as usize,
-            ),
+            Self::truncate(self.language.library_hints(), area.width as usize),
             style,
         );
     }
@@ -348,24 +408,24 @@ impl Library {
             String::from("#")
         };
         let h_track = if self.sort_by == LibrarySortBy::Title {
-            format!("TRACK {arrow}")
+            format!("{} {arrow}", self.language.col_track())
         } else {
-            String::from("TRACK")
+            String::from(self.language.col_track())
         };
         let h_artist = if self.sort_by == LibrarySortBy::Artist {
-            format!("ARTIST {arrow}")
+            format!("{} {arrow}", self.language.col_artist())
         } else {
-            String::from("ARTIST")
+            String::from(self.language.col_artist())
         };
         let h_album = if self.sort_by == LibrarySortBy::Album {
-            format!("ALBUM {arrow}")
+            format!("{} {arrow}", self.language.col_album())
         } else {
-            String::from("ALBUM")
+            String::from(self.language.col_album())
         };
         let h_added = if self.sort_by == LibrarySortBy::Default {
-            format!("ADDED {arrow}")
+            format!("{} {arrow}", self.language.col_added())
         } else {
-            String::from("ADDED")
+            String::from(self.language.col_added())
         };
 
         {
@@ -411,7 +471,7 @@ impl Library {
                     area,
                     x_time,
                     y,
-                    "TIME",
+                    self.language.col_time(),
                     time_w.saturating_sub(1) as usize,
                 );
                 self.draw_header_cell(buf, area, x_heart, y, "♥", heart_w as usize);
@@ -596,14 +656,16 @@ mod tests {
         let screen = make_library();
         let terminal = render(&screen, 120, 40);
         assert!(row_has(&terminal, 0, "LIBRARY"));
-        assert!(row_has(&terminal, 1, "My Mix"));
-        assert!(row_has(&terminal, 2, "Favorites"));
-        assert!(row_has(&terminal, 3, "Chill"));
-        assert!(row_has(&terminal, 4, "CHOOSE"));
-        assert!(row_has(&terminal, 5, "TRACK"));
-        assert!(row_has(&terminal, 5, "ADDED ▲"));
-        assert!(row_has(&terminal, 6, "Bohemian Rhapsody"));
-        assert!(row_has(&terminal, 6, "2025-11-04"));
+        assert!(row_has(&terminal, 1, "PLAYLISTS"));
+        assert!(row_has(&terminal, 2, "My Mix"));
+        assert!(row_has(&terminal, 3, "Favorites"));
+        assert!(row_has(&terminal, 4, "Chill"));
+        assert!(row_has(&terminal, 1, "TRACK"));
+        assert!(row_has(&terminal, 1, "ADDED ▲"));
+        assert!(row_has(&terminal, 2, "Bohemian Rhapsody"));
+        assert!(row_has(&terminal, 2, "2025-11-04"));
+        assert!(row_has(&terminal, 39, "[a] Add to playlist"));
+        assert!(row_has(&terminal, 39, "[o/r] Sort"));
     }
 
     #[test]
@@ -628,8 +690,8 @@ mod tests {
         screen.show_choose_modal = true;
         let terminal = render(&screen, 120, 40);
         assert!(row_has(&terminal, 0, "LIBRARY"));
-        assert!(row_has(&terminal, 17, "CHOOSE"));
-        assert!(row_has(&terminal, 18, "My Mix"));
+        assert!((10..30).any(|y| row_has(&terminal, y, "CHOOSE PLAYLIST")));
+        assert!((10..30).any(|y| row_has(&terminal, y, "My Mix")));
     }
 
     #[test]
@@ -638,8 +700,7 @@ mod tests {
         let terminal = render(&screen, 40, 12);
         assert!(row_has(&terminal, 0, "LIBRARY"));
         assert!(row_has(&terminal, 1, "My Mix"));
-        let any = (1..10).any(|y| row_has(&terminal, y, "CHOOSE"));
-        assert!(any);
+        assert!(row_has(&terminal, 11, "[a] Add"));
     }
 
     #[test]

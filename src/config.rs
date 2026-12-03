@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::models::AudioQuality;
 use crate::dsp::cavacore::SpectrumScale;
+use crate::ui::i18n::Language;
 
 /// Минимальная и максимальная высота панели спектра в строках терминала.
 pub const SPECTRUM_ROWS_MIN: u16 = 2;
@@ -64,7 +65,7 @@ pub struct AppConfig {
     /// `70`) даёт плотную картину. `None` — дефолт. Применяется только к `"absolute"`
     /// и не меняется при переключении шкалы. Переопределяется
     /// `DEEZER_TUI_SPECTRUM_ABS_DB` (в дБ).
-    #[serde(default)]
+    #[serde(default = "default_spectrum_abs_db_window")]
     pub spectrum_abs_db_window: Option<f32>,
     /// Скорость отклика полос шкалы `"absolute"`: `true` — быстрый пресет
     /// (`integral 0.55`, крутая гравитация падения, `sens` растёт втрое быстрее),
@@ -75,6 +76,9 @@ pub struct AppConfig {
     /// Свёрнут ли левый сайдбар навигации (переключается по `s`).
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Язык интерфейса (`"en"` или `"ru"`).
+    #[serde(default)]
+    pub language: Language,
 }
 
 fn default_volume() -> f32 {
@@ -102,7 +106,11 @@ fn default_db_scale() -> bool {
 }
 
 fn default_spectrum_scale() -> String {
-    SpectrumScale::TrackPeak.as_str().to_string()
+    SpectrumScale::Absolute.as_str().to_string()
+}
+
+fn default_spectrum_abs_db_window() -> Option<f32> {
+    Some(40.0)
 }
 
 impl Default for AppConfig {
@@ -118,9 +126,10 @@ impl Default for AppConfig {
             spectrum_scale: default_spectrum_scale(),
             spectrum_rows: None,
             spectrum_spread: 0.0,
-            spectrum_abs_db_window: None,
+            spectrum_abs_db_window: default_spectrum_abs_db_window(),
             spectrum_fast_response: None,
             sidebar_collapsed: false,
+            language: Language::default(),
         }
     }
 }
@@ -277,7 +286,7 @@ fn scale_from_setting(setting: &str, env_value: Option<&str>) -> SpectrumScale {
     setting
         .trim()
         .parse::<SpectrumScale>()
-        .unwrap_or(SpectrumScale::TrackPeak)
+        .unwrap_or(SpectrumScale::Absolute)
 }
 
 /// Разрешение высоты панели спектра: `0` и некорректные значения = авто.
@@ -348,7 +357,7 @@ mod tests {
     fn scale_and_rows_resolution() {
         use crate::dsp::cavacore::SpectrumScale;
         assert_eq!(scale_from_setting("legacy", None), SpectrumScale::Legacy);
-        assert_eq!(scale_from_setting("bogus", None), SpectrumScale::TrackPeak);
+        assert_eq!(scale_from_setting("bogus", None), SpectrumScale::Absolute);
         assert_eq!(
             scale_from_setting("legacy", Some("frame_peak")),
             SpectrumScale::FramePeak
@@ -474,6 +483,7 @@ mod tests {
             spectrum_abs_db_window: Some(45.0),
             spectrum_fast_response: Some(true),
             sidebar_collapsed: true,
+            language: Language::Ru,
         };
         config.save_to(&cfg_path).expect("save_to failed");
 

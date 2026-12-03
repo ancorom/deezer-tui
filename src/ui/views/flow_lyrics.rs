@@ -6,6 +6,7 @@
 use ratatui::prelude::*;
 
 use crate::api::models::LyricLine;
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 use crate::ui::widgets::{CoverArt, Spectrum};
 
@@ -25,6 +26,7 @@ pub struct FlowLyrics {
     pub spectrum: Spectrum,
     pub cover: Option<CoverArt>,
     pub flow_mode_label: String,
+    pub language: Language,
 }
 
 impl Default for FlowLyrics {
@@ -83,6 +85,7 @@ impl FlowLyrics {
             spectrum,
             cover: Some(CoverArt::solid(0x4F, 0xD1, 0xC5)),
             flow_mode_label: String::from("My Flow"),
+            language: Language::En,
         }
     }
 
@@ -152,11 +155,9 @@ impl Widget for &FlowLyrics {
         let title_style = Style::default()
             .fg(theme::color_from_hex(theme::GRAD_END))
             .bold();
-        let lyr_state = if self.show_lyrics { "ON" } else { "OFF" };
-        let header = format!(
-            "FLOW ● {}  │ [f] Flow Mode  [m] Track Menu  [y: Lyrics {}]",
-            self.flow_mode_label, lyr_state
-        );
+        let header = self
+            .language
+            .flow_header(&self.flow_mode_label, self.show_lyrics);
         buf.set_string(area.x, area.y, FlowLyrics::truncate(&header, w as usize), title_style);
 
         if h < 3 {
@@ -197,7 +198,7 @@ impl FlowLyrics {
         }
         let y_start = area.y + 1;
         let body_rows = row_end.saturating_sub(y_start);
-        let cover_h = body_rows.saturating_sub(5).min(width / 2).min(24);
+        let cover_h = body_rows.saturating_sub(6).min(width / 2).min(14);
         let cover_w = (cover_h * 2).min(width);
         let mut y_cursor = y_start;
 
@@ -209,7 +210,7 @@ impl FlowLyrics {
         }
 
         if y_cursor < row_end {
-            let queue_hdr = format!("DEEZER FLOW ({} tracks queued)", self.flow.len());
+            let queue_hdr = self.language.flow_queued(self.flow.len());
             Self::draw_header(buf, x, y_cursor, &queue_hdr, width as usize);
             y_cursor += 1;
         }
@@ -219,20 +220,33 @@ impl FlowLyrics {
             return;
         }
 
-        let scroll_offset = if self.selected_flow >= avail_rows / 2 {
-            self.selected_flow.saturating_sub(avail_rows / 3)
-        } else {
-            0
-        };
-
         let max_w = width as usize;
-        for (i, row) in self.flow.iter().enumerate().skip(scroll_offset) {
+        let mut flat: Vec<(usize, String)> = Vec::new();
+        let mut sel_end_row = 0usize;
+        for (i, row) in self.flow.iter().enumerate() {
+            let selected = self.selected_flow == i;
+            let prefix = if selected { "▶ " } else { "  " };
+            let full_label = format!("{}{} — {}", prefix, row.title, row.artist);
+            for (line_idx, wline) in Self::wrap_text(&full_label, max_w).into_iter().take(2).enumerate() {
+                let display_line = if line_idx > 0 {
+                    Self::truncate(&format!("    {wline}"), max_w)
+                } else {
+                    Self::truncate(&wline, max_w)
+                };
+                flat.push((i, display_line));
+                if i == self.selected_flow {
+                    sel_end_row = flat.len();
+                }
+            }
+        }
+        let target_anchor = (avail_rows * 2 / 3).max(1);
+        let scroll_rows = sel_end_row.saturating_sub(target_anchor);
+
+        for (i, display_line) in flat.into_iter().skip(scroll_rows) {
             if y_cursor >= row_end || y_cursor >= area.bottom() {
                 break;
             }
             let selected = self.selected_flow == i;
-            let prefix = if selected { "▶ " } else { "  " };
-            let full_label = format!("{}{} — {}", prefix, row.title, row.artist);
             let style = if selected {
                 Style::default()
                     .fg(theme::color_from_hex(theme::GRAD_START))
@@ -240,21 +254,8 @@ impl FlowLyrics {
             } else {
                 Style::default().fg(theme::color_from_hex(theme::TEXT_PRIMARY))
             };
-
-            // Переносим длинные названия до 2 строк строго внутри ширины левой колонки
-            let wrapped = Self::wrap_text(&full_label, max_w);
-            for (line_idx, wline) in wrapped.into_iter().take(2).enumerate() {
-                if y_cursor >= row_end || y_cursor >= area.bottom() {
-                    break;
-                }
-                let display_line = if line_idx > 0 {
-                    Self::truncate(&format!("    {wline}"), max_w)
-                } else {
-                    Self::truncate(&wline, max_w)
-                };
-                buf.set_string(x, y_cursor, &display_line, style);
-                y_cursor += 1;
-            }
+            buf.set_string(x, y_cursor, &display_line, style);
+            y_cursor += 1;
         }
     }
 
@@ -283,7 +284,7 @@ impl FlowLyrics {
         }
 
         let y0 = area.y + 1;
-        Self::draw_header(buf, text_x, y0, "LYRICS [Y to Hide]", text_w);
+        Self::draw_header(buf, text_x, y0, self.language.lyrics_header(), text_w);
 
         let list_start = y0 + 1;
         let visible_rows = row_end.saturating_sub(list_start) as usize;
@@ -291,7 +292,7 @@ impl FlowLyrics {
             return;
         }
         if self.lyrics.is_empty() {
-            let empty_msg = "No synchronized lyrics available (Instrumental / Unsynced)";
+            let empty_msg = self.language.no_lyrics_flow();
             for (idx, wline) in Self::wrap_text(empty_msg, text_w).into_iter().enumerate() {
                 let y = list_start + idx as u16;
                 if y >= row_end || y >= area.bottom() {
@@ -303,14 +304,20 @@ impl FlowLyrics {
         }
 
         let active = self.active_lyric_index();
-        let scroll_offset = if active >= visible_rows / 2 {
-            active.saturating_sub(visible_rows / 3)
-        } else {
-            0
-        };
+        let mut flat: Vec<(usize, String)> = Vec::new();
+        let mut active_end_row = 0usize;
+        for (i, line) in self.lyrics.iter().enumerate() {
+            for wrapped in Self::wrap_text(&line.line, text_w) {
+                flat.push((i, wrapped));
+                if i == active {
+                    active_end_row = flat.len();
+                }
+            }
+        }
+        let target_anchor = (visible_rows * 2 / 3).max(1);
+        let scroll_rows = active_end_row.saturating_sub(target_anchor);
 
-        let mut y = list_start;
-        for (i, line) in self.lyrics.iter().enumerate().skip(scroll_offset) {
+        for (y, (i, wrapped)) in (list_start..).zip(flat.into_iter().skip(scroll_rows)) {
             if y >= row_end || y >= area.bottom() {
                 break;
             }
@@ -325,19 +332,13 @@ impl FlowLyrics {
                 Style::default().fg(theme::color_from_hex(theme::TEXT_PRIMARY))
             };
 
-            for wrapped in Self::wrap_text(&line.line, text_w) {
-                if y >= row_end || y >= area.bottom() {
-                    break;
-                }
-                let text = if i == active {
-                    let pad = text_w.saturating_sub(wrapped.chars().count());
-                    format!("{wrapped}{}", " ".repeat(pad))
-                } else {
-                    wrapped
-                };
-                buf.set_string(text_x, y, &text, style);
-                y += 1;
-            }
+            let text = if i == active {
+                let pad = text_w.saturating_sub(wrapped.chars().count());
+                format!("{wrapped}{}", " ".repeat(pad))
+            } else {
+                wrapped
+            };
+            buf.set_string(text_x, y, &text, style);
         }
     }
 

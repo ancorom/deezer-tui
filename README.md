@@ -102,7 +102,7 @@ The token is your Deezer session cookie. The app never asks for your password.
 1. Log in to [deezer.com](https://www.deezer.com) in your browser (Chrome, Firefox, Edge).
 2. Open DevTools: `F12` (or `Ctrl+Shift+I` / `Cmd+Opt+I` on macOS).
 3. Go to **Application** (Chrome) / **Storage** (Firefox) → **Cookies** → `https://www.deezer.com`.
-4. Find the cookie named **`arl`** — a 32-character hex string. Copy its value
+4. Find the cookie named **`arl`** — a long hex string (typically 192 characters). Copy its value
    (do **not** copy `arl_ui`, it is a different cookie).
 5. Paste it into `~/.config/deezer-tui/config.toml` as `arl = "…"`, or launch the app
    and press `L` to paste it interactively (it is saved to the config file).
@@ -121,13 +121,14 @@ Environment variables override the file.
 arl = "0123456789abcdef0123456789abcdef"
 volume = 0.8
 preferred_quality = "FLAC"          # FLAC | MP3_320 | MP3_128
-spectrum_scale = "track_peak"       # track_peak | frame_peak | legacy | absolute
+spectrum_scale = "absolute"         # track_peak | frame_peak | legacy | absolute
 spectrum_abs_db_window = 40.0       # absolute scale only: contrast window in dB
 spectrum_fast_response = false      # absolute scale only: faster bars than cava smoothing
 spectrum_spread = 0.0               # 0.0 = off (cava-like), 1.35 = Monstercat look
 spectrum_rows = 5                   # omit for AUTO (4–6 rows depending on height)
 show_lyrics = true
 db_scale = true                     # Legacy height scale: dB window vs linear amplitude
+language = "en"                     # en | ru
 ```
 
 | Field | Type | Default | Notes |
@@ -139,12 +140,13 @@ db_scale = true                     # Legacy height scale: dB window vs linear a
 | `show_spectrum` | bool | `true` | Bottom spectrum panel; `v` toggles it live |
 | `show_lyrics` | bool | `true` | Synchronized lyrics panel; `y` toggles it live |
 | `db_scale` | bool | `true` | **Legacy** height scale only: 32 dB logarithmic window vs linear amplitude with `x^0.45` |
-| `spectrum_scale` | string | `track_peak` | `track_peak`, `frame_peak`, `legacy`, `absolute` (`"cava"` is accepted as an alias of `absolute`; see below) |
-| `spectrum_abs_db_window` | float or omitted | *(70)* | **Absolute** scale only: contrast window in dB, clamped to 24–90. `30`–`40` makes peaks hit the ceiling and drops quiet bands; `70` is the dense cava default |
+| `spectrum_scale` | string | `absolute` | `track_peak`, `frame_peak`, `legacy`, `absolute` (`"cava"` is accepted as an alias of `absolute`; see below) |
+| `spectrum_abs_db_window` | float or omitted | `40.0` | **Absolute** scale only: contrast window in dB, clamped to 24–90. `30`–`40` makes peaks hit the ceiling and drops quiet bands; `70` is the dense cava default |
 | `spectrum_fast_response` | bool or omitted | *(false)* | **Absolute** scale only: `true` = faster attack and release than the cava smoothing (see *Spectrum Response*) |
 | `spectrum_spread` | float | `0.0` | Neighbor pull-up base. `0.0` = off (bands independent, as in cava); `2.0`/`3.0` soft; `1.35` = the classic Monstercat look |
 | `spectrum_rows` | integer or omitted | *(AUTO)* | Panel height: AUTO picks 4–6 rows from the terminal height; explicit values are clamped to 2–12 |
 | `sidebar_collapsed` | bool | `false` | Left navigation sidebar collapsed; `s` toggles it |
+| `language` | string | `en` | UI language (`en` or `ru`), live-switchable on the Settings tab |
 
 Environment overrides:
 
@@ -193,6 +195,7 @@ vertical detail.
 
 | Key | Action |
 | --- | --- |
+| `?` | Help & keybindings overlay |
 | `q` | Quit |
 | `Space` | Play / pause (works on every screen) |
 | `n` / `>`, `p` / `<` | Next / previous track in the queue |
@@ -213,7 +216,7 @@ vertical detail.
 | `↑` / `↓`, `j` / `k` | Move in lists, panels and settings rows |
 | `o` / `r` (Library) | Cycle the sort criterion (Added, Title, Artist, Album) / flip the direction |
 | `h` / `l` (Library) | Focus the playlists panel / the tracks panel (also `Tab`) |
-| `a` (Library) | "Choose playlist" modal — add the current track to a playlist |
+| `a` / `d` (Library) | Add selected track to a playlist / remove selected track from playlist or Favorites |
 
 Settings rows are edited with `←`/`→` (cycle a value) or `Enter` (open / edit).
 

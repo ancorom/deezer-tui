@@ -109,31 +109,60 @@ impl Widget for &Modal {
         }
 
         if h >= 4 {
-            let max_w = (w - 2) as usize;
+            let pad: u16 = if w >= 8 { 2 } else { 1 };
+            let text_x = x0 + pad;
+            let max_w = w.saturating_sub(pad * 2) as usize;
             buf.set_string(
-                x0 + 1,
+                text_x,
                 y0 + 1,
                 Modal::truncate(&self.title, max_w).as_str(),
                 Modal::title_style(),
             );
 
             let list_start = y0 + 2;
-            for (i, row) in self.rows.iter().enumerate() {
-                let y = list_start + i as u16;
-                if y >= y0 + h - 1 {
-                    break;
-                }
-                let row_style = if row.selected {
-                    Modal::selected_style()
-                } else {
-                    Modal::row_style()
+            let visible_rows = (y0 + h - 1).saturating_sub(list_start) as usize;
+            if visible_rows > 0 && !self.rows.is_empty() {
+                let selected_idx = self
+                    .rows
+                    .iter()
+                    .position(|r| r.selected)
+                    .filter(|&idx| idx < self.rows.len());
+                let scroll_offset = match selected_idx {
+                    Some(sel) if sel >= visible_rows => {
+                        (sel + 1 - visible_rows).min(self.rows.len().saturating_sub(visible_rows))
+                    }
+                    _ => 0,
                 };
-                buf.set_string(
-                    x0 + 1,
-                    y,
-                    Modal::truncate(&row.text, max_w).as_str(),
-                    row_style,
-                );
+
+                for (vis_i, row) in self
+                    .rows
+                    .iter()
+                    .skip(scroll_offset)
+                    .take(visible_rows)
+                    .enumerate()
+                {
+                    let y = list_start + vis_i as u16;
+                    let row_style = if row.selected {
+                        Modal::selected_style()
+                    } else {
+                        Modal::row_style()
+                    };
+                    let mut text = Modal::truncate(&row.text, max_w);
+                    if row.selected {
+                        let char_len = text.chars().count();
+                        if char_len < max_w {
+                            text.push_str(&" ".repeat(max_w - char_len));
+                        }
+                    }
+                    buf.set_string(text_x, y, text.as_str(), row_style);
+                }
+
+                if scroll_offset > 0 && w >= 6 {
+                    buf.set_string(x0 + w - 2, list_start, "▲", Modal::border_style());
+                }
+                if scroll_offset + visible_rows < self.rows.len() && w >= 6 {
+                    buf.set_string(x0 + w - 2, y0 + h - 2, "▼", Modal::border_style());
+                }
             }
         }
     }
@@ -201,5 +230,14 @@ mod tests {
         let modal = Modal::new("T", vec!["x"], 0);
         let terminal = render(&modal, 4, 3);
         assert_eq!(at(&terminal, 0, 0), '╔');
+    }
+
+    #[test]
+    fn scrolls_long_list_to_keep_selected_visible() {
+        let items: Vec<String> = (0..25).map(|i| format!("Item {i}")).collect();
+        let modal = Modal::new("Scroll Test", items, 22);
+        let terminal = render(&modal, 40, 10);
+        assert!((2..9).any(|y| row_has(&terminal, y, "Item 22")));
+        assert!(!(2..9).any(|y| row_has(&terminal, y, "Item 0")));
     }
 }

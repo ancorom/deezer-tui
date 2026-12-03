@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,6 +14,7 @@ use anyhow::Result;
 use ratatui::init::DefaultTerminal;
 use ratatui::prelude::*;
 use rtrb::Consumer;
+use souvlaki::MediaControlEvent;
 use tokio::sync::mpsc;
 
 use crate::api::client::{DeezerClient, FlowPage};
@@ -28,6 +29,7 @@ use crate::audio::stream::DeezerStream;
 use crate::config::AppConfig;
 use crate::dsp::cavacore::{Cavacore, SpectrumResponse};
 use crate::mpris::{self, Mpris};
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 use crate::ui::views::flow_lyrics::{FlowLyrics, FlowRow};
 use crate::ui::views::library::{Library, LibraryFocus, LibrarySortBy, PlaylistEntry};
@@ -124,6 +126,10 @@ pub enum BgEvent {
         playlist_id: String,
         tracks: Vec<TrackData>,
     },
+    PlaylistLoadFailed {
+        playlist_id: String,
+        error: String,
+    },
     FlowMoreLoaded {
         generation: u64,
         page: FlowPage,
@@ -140,14 +146,25 @@ pub enum BgEvent {
         mode_label: String,
         tracks: Vec<TrackData>,
     },
-    PlaylistModified {
-        message: String,
+    PlaylistAddResult {
+        playlist_id: String,
+        playlist_title: String,
+        track: TrackData,
+        result: Result<(), String>,
     },
-    FavoriteToggled {
+    PlaylistRemoveResult {
+        playlist_id: String,
+        playlist_title: String,
         track_id: String,
-        is_favorite: bool,
         title: String,
+        result: Result<(), String>,
     },
+    FavoriteToggleResult {
+        track: TrackData,
+        make_favorite: bool,
+        result: Result<(), String>,
+    },
+    MprisCommand(MediaControlEvent),
     TrackStarted {
         req_id: u64,
         track: TrackData,
@@ -206,6 +223,8 @@ pub struct App {
     pub status_message: Option<String>,
 
     // Живые коллекции треков и активная очередь воспроизведения
+    pub favorite_ids: HashSet<String>,
+    pub favorite_tracks: Vec<TrackData>,
     pub search_tracks: Vec<TrackData>,
     pub library_tracks: Vec<TrackData>,
     pub playlist_tracks_cache: HashMap<String, Vec<TrackData>>,
@@ -216,11 +235,13 @@ pub struct App {
     pub search_loading_more: bool,
     pub search_end_reached: bool,
     pub search_page_index: usize,
+    pub search_api_offset: usize,
 
     // Модальные окна и меню действий
     pub show_arl_modal: bool,
     pub arl_input: String,
     pub show_track_info_modal: bool,
+    pub show_help_modal: bool,
     pub show_track_menu: bool,
     pub track_menu_target: Option<TrackData>,
     pub track_menu_selected: usize,
@@ -264,6 +285,7 @@ pub struct App {
     pub prefetch_slot: Arc<PrefetchSlot>,
     pub gapless_policy: GaplessPolicy,
     pub mpris: Option<Mpris>,
+    pub mpris_attached: bool,
 }
 
 impl Default for App {
@@ -295,6 +317,15 @@ impl App {
         );
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let mpris = Mpris::new().ok();
+        let mpris_attached = if let Some(ref m) = mpris {
+            let m_tx = bg_tx.clone();
+            m.attach(move |ev| {
+                let _ = m_tx.send(BgEvent::MprisCommand(ev));
+            })
+            .is_ok()
+        } else {
+            false
+        };
 
         let mut global_spectrum = Spectrum::new(64);
         let demo: Vec<f32> = (0..64)
@@ -320,17 +351,27 @@ impl App {
 
         let now_playing = NowPlaying {
             show_lyrics: cfg.show_lyrics,
+            language: cfg.language,
             ..Default::default()
+        };
+        let search = Search {
+            language: cfg.language,
+            ..Search::default()
+        };
+        let library = Library {
+            language: cfg.language,
+            ..Library::default()
         };
         let flow_lyrics = FlowLyrics {
             show_lyrics: cfg.show_lyrics,
+            language: cfg.language,
             ..Default::default()
         };
 
         let app = Self {
             now_playing,
-            search: Search::default(),
-            library: Library::default(),
+            search,
+            library,
             flow_lyrics,
             settings,
             global_spectrum,
@@ -342,6 +383,8 @@ impl App {
             client: Arc::new(DeezerClient::new().expect("build reqwest client")),
             user_label: None,
             status_message: None,
+            favorite_ids: HashSet::new(),
+            favorite_tracks: Vec::new(),
             search_tracks: Vec::new(),
             library_tracks: Vec::new(),
             playlist_tracks_cache: HashMap::new(),
@@ -352,9 +395,11 @@ impl App {
             search_loading_more: false,
             search_end_reached: false,
             search_page_index: 0,
+            search_api_offset: 0,
             show_arl_modal: false,
             arl_input: cfg.effective_arl().unwrap_or_default(),
             show_track_info_modal: false,
+            show_help_modal: false,
             show_track_menu: false,
             track_menu_target: None,
             track_menu_selected: 0,
@@ -389,6 +434,7 @@ impl App {
             prefetch_slot: Arc::new(PrefetchSlot::new()),
             gapless_policy: GaplessPolicy::default(),
             mpris,
+            mpris_attached,
         };
 
         app.spawn_initial_load();
@@ -406,6 +452,20 @@ impl App {
             self.user_label.as_deref(),
             self.status_message.as_deref(),
         );
+    }
+
+    pub fn apply_language(&mut self, lang: Language) {
+        self.config.language = lang;
+        self.now_playing.language = lang;
+        self.search.language = lang;
+        self.library.language = lang;
+        self.flow_lyrics.language = lang;
+        self.settings.language = lang;
+        if let Some(fav_pl) = self.library.playlists.iter_mut().find(|p| p.id == "fav") {
+            fav_pl.title = lang.favorites_title().to_string();
+        }
+        self.sync_settings_view();
+        self.save_config();
     }
 
     fn spawn_initial_load(&self) {
@@ -451,7 +511,7 @@ impl App {
         }
         self.loading_more_flow = true;
         let tx = self.bg_tx.clone();
-        let mut client = (*self.client).clone();
+        let client = (*self.client).clone();
         let arl_opt = self.config.effective_arl();
         let mode = FLOW_MODES.get(self.current_flow_mode_idx).copied();
         let generation = self.flow_generation;
@@ -463,7 +523,7 @@ impl App {
                 && let Some(arl) = arl_opt
                 && !arl.is_empty()
             {
-                let _ = client.login_arl(&arl).await;
+                let _ = client.ensure_authenticated(&arl).await;
             }
             let res = match mode {
                 Some((_, code, is_genre, param)) if code != "my_flow" && is_genre => {
@@ -636,7 +696,240 @@ impl App {
         if track_id.is_empty() || track_id == "0" {
             return false;
         }
-        self.library_tracks.iter().any(|t| t.track_id == track_id)
+        self.favorite_ids.contains(track_id)
+    }
+
+    pub fn sync_favorites_views(&mut self) {
+        self.favorite_ids = self
+            .favorite_tracks
+            .iter()
+            .filter(|t| !t.track_id.is_empty() && t.track_id != "0")
+            .map(|t| t.track_id.clone())
+            .collect();
+
+        self.playlist_tracks_cache
+            .insert("fav".to_string(), self.favorite_tracks.clone());
+
+        for (idx, r) in self.search.rows.iter_mut().enumerate() {
+            let tid = self
+                .search_tracks
+                .get(idx)
+                .map(|t| t.track_id.as_str())
+                .unwrap_or(r.track_id.as_str());
+            r.favorite = !tid.is_empty() && tid != "0" && self.favorite_ids.contains(tid);
+        }
+
+        for pl in &mut self.library.playlists {
+            if pl.id == "fav" {
+                pl.title = self.config.language.favorites_title().to_string();
+                pl.tracks = self
+                    .favorite_tracks
+                    .iter()
+                    .map(|t| SearchRow {
+                        track_id: t.track_id.clone(),
+                        artist: t.artist.clone(),
+                        album: t.album.clone(),
+                        track: t.title.clone(),
+                        time: t.formatted_duration(),
+                        added: t.formatted_date_add(),
+                        favorite: true,
+                    })
+                    .collect();
+                pl.num_tracks = pl.tracks.len() as u64;
+            } else {
+                for r in &mut pl.tracks {
+                    r.favorite = !r.track_id.is_empty()
+                        && r.track_id != "0"
+                        && self.favorite_ids.contains(&r.track_id);
+                }
+            }
+        }
+
+        if self
+            .library
+            .playlists
+            .get(self.library.selected_playlist)
+            .is_some_and(|p| p.id == "fav")
+        {
+            self.resort_active_library_playlist();
+        }
+
+        self.now_playing.is_favorite = self
+            .current_track
+            .as_ref()
+            .is_some_and(|t| self.is_track_favorite(&t.track_id));
+    }
+
+    pub fn spawn_toggle_favorite(&mut self, track: TrackData) {
+        let arl_opt = self.config.effective_arl();
+        if !self.client.is_authenticated() && arl_opt.is_none() {
+            self.set_toast(self.config.language.toast_need_arl());
+            return;
+        }
+        let make_favorite = !self.is_track_favorite(&track.track_id);
+        let client = Arc::clone(&self.client);
+        let bg_tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            if !client.is_authenticated()
+                && let Some(ref arl) = arl_opt
+                && let Err(e) = client.ensure_authenticated(arl).await
+            {
+                let _ = bg_tx.send(BgEvent::FavoriteToggleResult {
+                    track,
+                    make_favorite,
+                    result: Err(e.to_string()),
+                });
+                return;
+            }
+            let mut resolved = track.clone();
+            if resolved.track_id.is_empty() || resolved.track_id == "0" {
+                match client.resolve_track_id(&resolved).await {
+                    Some(id) => resolved.track_id = id,
+                    None => {
+                        let _ = bg_tx.send(BgEvent::FavoriteToggleResult {
+                            track: resolved,
+                            make_favorite,
+                            result: Err("Could not resolve track ID".into()),
+                        });
+                        return;
+                    }
+                }
+            }
+            let tid = resolved.track_id.clone();
+            let res = if make_favorite {
+                client.add_favorite(&tid).await
+            } else {
+                client.remove_favorite(&tid).await
+            };
+            let _ = bg_tx.send(BgEvent::FavoriteToggleResult {
+                track: resolved,
+                make_favorite,
+                result: res.map_err(|e| e.to_string()),
+            });
+        });
+    }
+
+    pub fn spawn_add_to_playlist(&mut self, pl_id: String, pl_title: String, track: TrackData) {
+        if pl_id == "fav" {
+            if self.is_track_favorite(&track.track_id) {
+                self.set_toast(self.config.language.toast_added_fav(&track.title));
+                return;
+            }
+            self.spawn_toggle_favorite(track);
+            return;
+        }
+
+        let arl_opt = self.config.effective_arl();
+        if !self.client.is_authenticated() && arl_opt.is_none() {
+            self.set_toast(self.config.language.toast_need_arl());
+            return;
+        }
+
+        let client = Arc::clone(&self.client);
+        let bg_tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            if !client.is_authenticated()
+                && let Some(ref arl) = arl_opt
+                && let Err(e) = client.ensure_authenticated(arl).await
+            {
+                let _ = bg_tx.send(BgEvent::PlaylistAddResult {
+                    playlist_id: pl_id,
+                    playlist_title: pl_title,
+                    track,
+                    result: Err(e.to_string()),
+                });
+                return;
+            }
+            let mut resolved = track.clone();
+            if resolved.track_id.is_empty() || resolved.track_id == "0" {
+                match client.resolve_track_id(&resolved).await {
+                    Some(id) => resolved.track_id = id,
+                    None => {
+                        let _ = bg_tx.send(BgEvent::PlaylistAddResult {
+                            playlist_id: pl_id,
+                            playlist_title: pl_title,
+                            track: resolved,
+                            result: Err("Could not resolve track ID".into()),
+                        });
+                        return;
+                    }
+                }
+            }
+            let tid = resolved.track_id.clone();
+            let res = client.add_to_playlist(&pl_id, &[&tid]).await;
+            let _ = bg_tx.send(BgEvent::PlaylistAddResult {
+                playlist_id: pl_id,
+                playlist_title: pl_title,
+                track: resolved,
+                result: res.map_err(|e| e.to_string()),
+            });
+        });
+    }
+
+    pub fn spawn_remove_selected_from_library(&mut self) {
+        let Some(pl) = self.library.playlists.get(self.library.selected_playlist) else {
+            return;
+        };
+        let pl_id = pl.id.clone();
+        let pl_title = pl.title.clone();
+        let Some(row) = pl.tracks.get(self.library.selected_track) else {
+            return;
+        };
+        let tid = if !row.track_id.is_empty() && row.track_id != "0" {
+            row.track_id.clone()
+        } else if let Some(t) = self.library_tracks.get(self.library.selected_track) {
+            t.track_id.clone()
+        } else {
+            return;
+        };
+        let title = row.track.clone();
+        if pl_id == "fav" {
+            let track = self
+                .library_tracks
+                .get(self.library.selected_track)
+                .cloned()
+                .unwrap_or_else(|| TrackData {
+                    track_id: tid,
+                    title,
+                    artist: row.artist.clone(),
+                    album: row.album.clone(),
+                    duration: row.time.clone(),
+                    ..Default::default()
+                });
+            self.spawn_toggle_favorite(track);
+            return;
+        }
+
+        let arl_opt = self.config.effective_arl();
+        if !self.client.is_authenticated() && arl_opt.is_none() {
+            self.set_toast(self.config.language.toast_need_arl());
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let bg_tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            if !client.is_authenticated()
+                && let Some(ref arl) = arl_opt
+                && let Err(e) = client.ensure_authenticated(arl).await
+            {
+                let _ = bg_tx.send(BgEvent::PlaylistRemoveResult {
+                    playlist_id: pl_id,
+                    playlist_title: pl_title,
+                    track_id: tid,
+                    title,
+                    result: Err(e.to_string()),
+                });
+                return;
+            }
+            let res = client.remove_from_playlist(&pl_id, &[&tid]).await;
+            let _ = bg_tx.send(BgEvent::PlaylistRemoveResult {
+                playlist_id: pl_id,
+                playlist_title: pl_title,
+                track_id: tid,
+                title,
+                result: res.map_err(|e| e.to_string()),
+            });
+        });
     }
 
     pub fn execute_track_menu_action(&mut self) {
@@ -647,43 +940,13 @@ impl App {
 
         match self.track_menu_selected {
             0 => {
-                // Избранное
                 self.show_track_menu = false;
-                let client = Arc::clone(&self.client);
-                let bg_tx = self.bg_tx.clone();
-                let tid = track.track_id.clone();
-                let title = track.title.clone();
-                let is_fav = self.is_track_favorite(&tid);
-
-                if is_fav {
-                    self.library_tracks.retain(|t| t.track_id != tid);
-                    self.set_toast(format!("💔 «{title}» удален из Любимых"));
-                    self.rt.spawn(async move {
-                        let _ = client.remove_favorite(&tid).await;
-                        let _ = bg_tx.send(BgEvent::FavoriteToggled {
-                            track_id: tid,
-                            is_favorite: false,
-                            title,
-                        });
-                    });
-                } else {
-                    self.library_tracks.push(track.clone());
-                    self.set_toast(format!("❤️ «{title}» добавлен в Любимые"));
-                    self.rt.spawn(async move {
-                        let _ = client.add_favorite(&tid).await;
-                        let _ = bg_tx.send(BgEvent::FavoriteToggled {
-                            track_id: tid,
-                            is_favorite: true,
-                            title,
-                        });
-                    });
-                }
+                self.spawn_toggle_favorite(track);
             }
             1 => {
-                // Добавить в плейлист
                 if self.library.playlists.is_empty() {
                     self.show_track_menu = false;
-                    self.set_toast("Нет доступных плейлистов");
+                    self.set_toast(self.config.language.toast_no_playlists());
                 } else {
                     self.show_track_menu = false;
                     self.show_playlist_picker = true;
@@ -691,14 +954,13 @@ impl App {
                 }
             }
             2 => {
-                // Запустить микс по треку
                 self.show_track_menu = false;
                 let client = Arc::clone(&self.client);
                 let bg_tx = self.bg_tx.clone();
                 let mut tid = track.track_id.clone();
                 let title = track.title.clone();
                 let artist = track.artist.clone();
-                self.set_toast(format!("📻 Загрузка микса по треку «{title}»..."));
+                self.set_toast(self.config.language.toast_loading_mix(&title));
                 self.rt.spawn(async move {
                     if tid.is_empty() || tid == "0" {
                         let q = format!("track:\"{}\" artist:\"{}\"", title, artist);
@@ -716,12 +978,10 @@ impl App {
                 });
             }
             3 => {
-                // Информация о треке
                 self.show_track_menu = false;
                 self.show_track_info_modal = true;
             }
             _ => {
-                // Закрыть
                 self.show_track_menu = false;
             }
         }
@@ -732,39 +992,12 @@ impl App {
         let Some(track) = self.track_menu_target.clone() else {
             return;
         };
-        let Some(pl) = self.library.playlists.get_mut(self.playlist_picker_selected) else {
+        let Some(pl) = self.library.playlists.get(self.playlist_picker_selected) else {
             return;
         };
         let pl_id = pl.id.clone();
         let pl_title = pl.title.clone();
-        let tid = track.track_id.clone();
-        let title = track.title.clone();
-
-        pl.tracks.push(SearchRow {
-            track_id: tid.clone(),
-            artist: track.artist.clone(),
-            album: track.album.clone(),
-            track: track.title.clone(),
-            time: track.formatted_duration(),
-            added: track.formatted_date_add(),
-            favorite: false,
-        });
-        pl.num_tracks = pl.tracks.len() as u64;
-
-        self.set_toast(format!("✓ «{title}» добавлен в «{pl_title}»"));
-
-        let client = Arc::clone(&self.client);
-        let bg_tx = self.bg_tx.clone();
-        self.rt.spawn(async move {
-            let msg = if pl_id == "fav" {
-                let _ = client.add_favorite(&tid).await;
-                format!("❤️ «{title}» добавлен в Избранное")
-            } else {
-                let _ = client.add_to_playlist(&pl_id, &[&tid]).await;
-                format!("✓ «{title}» сохранён в «{pl_title}»")
-            };
-            let _ = bg_tx.send(BgEvent::PlaylistModified { message: msg });
-        });
+        self.spawn_add_to_playlist(pl_id, pl_title, track);
     }
 
     pub fn execute_select_flow_mode(&mut self) {
@@ -784,19 +1017,19 @@ impl App {
         self.flow_mood_playlist = None;
         self.flow_mood_exclude = None;
         self.loading_more_flow = false;
-        self.set_toast(format!("Loading flow: {label}"));
+        self.set_toast(self.config.language.toast_loading_flow(label));
 
         let client = Arc::clone(&self.client);
         let bg_tx = self.bg_tx.clone();
         let mode_label = label.to_string();
         let arl_opt = self.config.effective_arl();
         self.rt.spawn(async move {
-            let mut client = (*client).clone();
+            let client = (*client).clone();
             if !client.is_authenticated()
                 && let Some(arl) = arl_opt
                 && !arl.is_empty()
             {
-                let _ = client.login_arl(&arl).await;
+                let _ = client.ensure_authenticated(&arl).await;
             }
             let tracks = if code == "my_flow" {
                 client.get_flow().await.unwrap_or_default()
@@ -835,25 +1068,33 @@ impl App {
 
         self.library.loading = true;
         let tx = self.bg_tx.clone();
-        let mut client = (*self.client).clone();
+        let client = (*self.client).clone();
         let arl_opt = self.config.effective_arl();
         self.rt.spawn(async move {
             if !client.is_authenticated()
                 && let Some(arl) = arl_opt
                 && !arl.is_empty()
             {
-                let _ = client.login_arl(&arl).await;
+                let _ = client.ensure_authenticated(&arl).await;
             }
             let res = if playlist_id == "fav" {
                 client.get_favorites().await
             } else {
                 client.get_playlist_tracks(&playlist_id).await
             };
-            if let Ok(tracks) = res {
-                let _ = tx.send(BgEvent::PlaylistTracksLoaded {
-                    playlist_id,
-                    tracks,
-                });
+            match res {
+                Ok(tracks) => {
+                    let _ = tx.send(BgEvent::PlaylistTracksLoaded {
+                        playlist_id,
+                        tracks,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::PlaylistLoadFailed {
+                        playlist_id,
+                        error: e.to_string(),
+                    });
+                }
             }
         });
     }
@@ -872,6 +1113,7 @@ impl App {
             self.library_tracks = tracks;
             self.resort_active_library_playlist();
         } else {
+            let is_fav_pl = playlist_id == "fav";
             let rows: Vec<SearchRow> = tracks
                 .iter()
                 .map(|t| SearchRow {
@@ -881,7 +1123,7 @@ impl App {
                     track: t.title.clone(),
                     time: t.formatted_duration(),
                     added: t.formatted_date_add(),
-                    favorite: playlist_id == "fav",
+                    favorite: is_fav_pl || self.is_track_favorite(&t.track_id),
                 })
                 .collect();
             if let Some(entry) = self
@@ -956,7 +1198,7 @@ impl App {
                 }
             }
 
-            let is_fav = pl_id == "fav";
+            let is_fav_pl = pl_id == "fav";
             let rows: Vec<SearchRow> = sorted
                 .iter()
                 .map(|t| SearchRow {
@@ -966,7 +1208,7 @@ impl App {
                     track: t.title.clone(),
                     time: t.formatted_duration(),
                     added: t.formatted_date_add(),
-                    favorite: is_fav,
+                    favorite: is_fav_pl || self.is_track_favorite(&t.track_id),
                 })
                 .collect();
 
@@ -1134,26 +1376,13 @@ impl App {
                     self.status_message = Some(format!("Logged in as {user_name}"));
                     self.sync_settings_view();
 
+                    self.favorite_tracks = favorites.clone();
                     self.library_tracks = favorites.clone();
-                    self.playlist_tracks_cache
-                        .insert("fav".to_string(), favorites.clone());
-                    let fav_rows: Vec<SearchRow> = favorites
-                        .iter()
-                        .map(|t| SearchRow {
-                            track_id: t.track_id.clone(),
-                            artist: t.artist.clone(),
-                            album: t.album.clone(),
-                            track: t.title.clone(),
-                            time: t.formatted_duration(),
-                            added: t.formatted_date_add(),
-                            favorite: true,
-                        })
-                        .collect();
                     let mut entries = vec![PlaylistEntry {
                         id: "fav".into(),
-                        title: "Favorites".into(),
-                        num_tracks: fav_rows.len() as u64,
-                        tracks: fav_rows,
+                        title: self.config.language.favorites_title().to_string(),
+                        num_tracks: favorites.len() as u64,
+                        tracks: Vec::new(),
                     }];
                     for p in playlists {
                         if p.playlist_id != "fav"
@@ -1170,6 +1399,7 @@ impl App {
                     self.library.playlists = entries;
                     self.library.selected_playlist = 0;
                     self.library.selected_track = 0;
+                    self.sync_favorites_views();
 
                     if !flow.is_empty() {
                         self.flow_lyrics.flow = flow
@@ -1197,7 +1427,7 @@ impl App {
                             track: t.title.clone(),
                             time: t.formatted_duration(),
                             added: t.formatted_date_add(),
-                            favorite: false,
+                            favorite: self.is_track_favorite(&t.track_id),
                         })
                         .collect();
                     self.flow_lyrics.flow = tracks
@@ -1207,30 +1437,38 @@ impl App {
                             artist: t.artist.clone(),
                         })
                         .collect();
-                    if let Some(first_pl) = self.library.playlists.first_mut() {
-                        first_pl.tracks = tracks
-                            .iter()
-                            .take(15)
-                            .map(|t| SearchRow {
-                                track_id: t.track_id.clone(),
-                                artist: t.artist.clone(),
-                                album: t.album.clone(),
-                                track: t.title.clone(),
-                                time: t.formatted_duration(),
-                                added: t.formatted_date_add(),
-                                favorite: true,
-                            })
-                            .collect();
-                        first_pl.num_tracks = first_pl.tracks.len() as u64;
-                        let first_id = first_pl.id.clone();
-                        self.playlist_tracks_cache.insert(first_id, tracks.clone());
-                    }
+                    let chart_rows: Vec<SearchRow> = tracks
+                        .iter()
+                        .map(|t| SearchRow {
+                            track_id: t.track_id.clone(),
+                            artist: t.artist.clone(),
+                            album: t.album.clone(),
+                            track: t.title.clone(),
+                            time: t.formatted_duration(),
+                            added: t.formatted_date_add(),
+                            favorite: self.is_track_favorite(&t.track_id),
+                        })
+                        .collect();
+                    self.library.playlists = vec![PlaylistEntry {
+                        id: "chart".into(),
+                        title: "Guest Chart".into(),
+                        num_tracks: chart_rows.len() as u64,
+                        tracks: chart_rows,
+                    }];
+                    self.library.selected_playlist = 0;
+                    self.library.selected_track = 0;
+                    self.playlist_tracks_cache
+                        .insert("chart".to_string(), tracks.clone());
                     self.search_tracks = tracks.clone();
                     self.library_tracks = tracks.clone();
                     self.flow_tracks = tracks;
                 }
                 BgEvent::SearchDone(tracks) => {
                     self.search.loading = false;
+                    self.search_api_offset = tracks.len();
+                    if tracks.is_empty() {
+                        self.search_end_reached = true;
+                    }
                     // Объединяем полученные треки с уже отображенными локальными, удаляя дубликаты
                     for t in tracks {
                         if !self
@@ -1258,9 +1496,11 @@ impl App {
                 }
                 BgEvent::SearchMoreLoaded(more_tracks) => {
                     self.search_loading_more = false;
-                    if more_tracks.is_empty() {
+                    let raw_len = more_tracks.len();
+                    if raw_len == 0 {
                         self.search_end_reached = true;
                     } else {
+                        self.search_api_offset += raw_len;
                         let mut added = 0;
                         for t in more_tracks {
                             if !self
@@ -1295,6 +1535,10 @@ impl App {
                     self.library.loading = false;
                     self.apply_playlist_tracks(&playlist_id, tracks);
                 }
+                BgEvent::PlaylistLoadFailed { playlist_id: _, error } => {
+                    self.library.loading = false;
+                    self.set_toast(self.config.language.toast_playlist_error(&error));
+                }
                 BgEvent::FlowMoreLoaded { generation, page } => {
                     self.loading_more_flow = false;
                     self.accept_flow_page(generation, page);
@@ -1302,7 +1546,7 @@ impl App {
                 BgEvent::FlowLoadFailed { generation } => {
                     self.loading_more_flow = false;
                     if generation == self.flow_generation {
-                        self.set_toast("Flow: could not load more tracks");
+                        self.set_toast(self.config.language.toast_flow_more_failed());
                     }
                 }
                 BgEvent::TrackRadioLoaded { seed_title, tracks } => {
@@ -1321,9 +1565,9 @@ impl App {
                         if let Some(track) = self.queue.set_queue(tracks, 0) {
                             self.start_track_playback(track);
                         }
-                        self.set_toast(format!("Radio mix started for \"{seed_title}\""));
+                        self.set_toast(self.config.language.toast_radio_started(&seed_title));
                     } else {
-                        self.set_toast(format!("No mix found for \"{seed_title}\""));
+                        self.set_toast(self.config.language.toast_no_mix(&seed_title));
                     }
                 }
                 BgEvent::FlowModeTracksLoaded {
@@ -1349,22 +1593,148 @@ impl App {
                         if let Some(track) = self.queue.set_queue(tracks, 0) {
                             self.start_track_playback(track);
                         }
-                        self.set_toast(format!("Flow started: {mode_label}"));
+                        self.set_toast(self.config.language.toast_flow_started(&mode_label));
                     } else {
-                        self.set_toast(format!("Could not load flow: {mode_label}"));
+                        self.set_toast(self.config.language.toast_flow_failed(&mode_label));
                     }
                 }
-                BgEvent::PlaylistModified { message } => {
-                    self.set_toast(message);
-                }
-                BgEvent::FavoriteToggled { track_id, is_favorite, title } => {
-                    if is_favorite {
-                        self.set_toast(format!("❤️ «{title}» добавлен в Любимые"));
-                    } else {
-                        self.library_tracks.retain(|t| t.track_id != track_id);
-                        self.set_toast(format!("💔 «{title}» удален из Любимых"));
+                BgEvent::PlaylistAddResult {
+                    playlist_id,
+                    playlist_title,
+                    track,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        let already_cached = self.playlist_tracks_cache.contains_key(&playlist_id);
+                        let known_empty = self
+                            .library
+                            .playlists
+                            .iter()
+                            .find(|p| p.id == playlist_id)
+                            .is_some_and(|p| p.num_tracks == 0 && p.tracks.is_empty());
+                        if already_cached || known_empty {
+                            let cached = self
+                                .playlist_tracks_cache
+                                .entry(playlist_id.clone())
+                                .or_default();
+                            if !cached.iter().any(|t| t.track_id == track.track_id) {
+                                cached.push(track.clone());
+                            }
+                            let updated_cache = cached.clone();
+                            self.apply_playlist_tracks(&playlist_id, updated_cache);
+                        } else {
+                            if let Some(pl) = self
+                                .library
+                                .playlists
+                                .iter_mut()
+                                .find(|p| p.id == playlist_id)
+                            {
+                                pl.num_tracks = pl.num_tracks.saturating_add(1);
+                            }
+                            self.spawn_load_playlist_tracks(playlist_id);
+                        }
+                        self.set_toast(
+                            self.config
+                                .language
+                                .toast_added_playlist(&track.title, &playlist_title),
+                        );
                     }
-                }
+                    Err(err) => {
+                        self.set_toast(self.config.language.toast_playlist_error(&err));
+                    }
+                },
+                BgEvent::PlaylistRemoveResult {
+                    playlist_id,
+                    playlist_title,
+                    track_id,
+                    title,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        if let Some(cached) = self.playlist_tracks_cache.get_mut(&playlist_id) {
+                            cached.retain(|t| t.track_id != track_id);
+                            let cloned = cached.clone();
+                            self.apply_playlist_tracks(&playlist_id, cloned);
+                        } else if let Some(pl) = self
+                            .library
+                            .playlists
+                            .iter_mut()
+                            .find(|p| p.id == playlist_id)
+                        {
+                            pl.tracks.retain(|r| r.track_id != track_id);
+                            pl.num_tracks = pl.tracks.len() as u64;
+                        }
+                        if let Some(pl) = self.library.playlists.get(self.library.selected_playlist)
+                            && pl.id == playlist_id
+                            && self.library.selected_track >= pl.tracks.len()
+                        {
+                            self.library.selected_track = pl.tracks.len().saturating_sub(1);
+                        }
+                        self.set_toast(
+                            self.config
+                                .language
+                                .toast_removed_playlist(&title, &playlist_title),
+                        );
+                    }
+                    Err(err) => {
+                        self.set_toast(self.config.language.toast_playlist_error(&err));
+                    }
+                },
+                BgEvent::FavoriteToggleResult {
+                    track,
+                    make_favorite,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        if make_favorite {
+                            if !self
+                                .favorite_tracks
+                                .iter()
+                                .any(|t| t.track_id == track.track_id)
+                            {
+                                self.favorite_tracks.insert(0, track.clone());
+                            }
+                            self.set_toast(self.config.language.toast_added_fav(&track.title));
+                        } else {
+                            self.favorite_tracks
+                                .retain(|t| t.track_id != track.track_id);
+                            self.set_toast(self.config.language.toast_removed_fav(&track.title));
+                        }
+                        self.sync_favorites_views();
+                    }
+                    Err(err) => {
+                        self.set_toast(self.config.language.toast_fav_error(&err));
+                    }
+                },
+                BgEvent::MprisCommand(ev) => match ev {
+                    MediaControlEvent::Play => {
+                        if self.now_playing.paused {
+                            self.toggle_play_pause();
+                        }
+                    }
+                    MediaControlEvent::Pause => {
+                        if !self.now_playing.paused {
+                            self.toggle_play_pause();
+                        }
+                    }
+                    MediaControlEvent::Toggle => self.toggle_play_pause(),
+                    MediaControlEvent::Next => self.play_next_in_queue(),
+                    MediaControlEvent::Previous => self.play_prev_in_queue(),
+                    MediaControlEvent::Stop => {
+                        if !self.now_playing.paused {
+                            self.toggle_play_pause();
+                        }
+                    }
+                    MediaControlEvent::SetVolume(vol) => {
+                        self.volume = (vol as f32).clamp(0.0, 1.0);
+                        if let Some(ref out) = self.audio_output {
+                            out.set_volume(self.volume);
+                        }
+                        self.config.volume = self.volume;
+                        self.save_config();
+                    }
+                    _ => {}
+                },
                 BgEvent::TrackStarted {
                     req_id,
                     track,
@@ -1380,19 +1750,51 @@ impl App {
                     if req_id != self.playback_seq.load(Ordering::SeqCst) {
                         continue;
                     }
+                    self.cavacore.reset_track_gain();
                     self.now_playing.badge = badge;
                     self.now_playing.track = track.title.clone();
                     self.now_playing.artist = format!("{} — {}", track.artist, track.album);
                     self.now_playing.paused = false;
                     self.now_playing.progress = 0.0;
+                    self.now_playing.is_favorite = self.is_track_favorite(&track.track_id);
+                    self.now_playing.queue_pos = if self.queue.tracks.is_empty() {
+                        None
+                    } else {
+                        Some((self.queue.current_index + 1, self.queue.tracks.len()))
+                    };
                     if let Some(c) = cover {
                         self.now_playing.cover = Some(c.clone());
                         self.flow_lyrics.cover = Some(c);
+                    } else {
+                        let placeholder = CoverArt::solid(0x4F, 0xD1, 0xC5);
+                        self.now_playing.cover = Some(placeholder.clone());
+                        self.flow_lyrics.cover = Some(placeholder);
                     }
                     self.now_playing.lyrics = lyrics.clone();
                     self.now_playing.position_ms = 0;
                     self.flow_lyrics.lyrics = lyrics;
                     self.flow_lyrics.position_ms = 0;
+
+                    if tech_info.codec_name == "SYNTH" {
+                        self.set_toast("Stream unavailable — playing synth fallback");
+                    }
+
+                    if self.mpris_attached
+                        && let Some(ref mpris) = self.mpris
+                    {
+                        let cov_url = track
+                            .cover_url_direct
+                            .clone()
+                            .or_else(|| mpris::cover_url(&track.album_picture));
+                        let _ = mpris.set_track(
+                            &track.title,
+                            &track.artist,
+                            &track.album,
+                            Duration::from_secs(tech_info.duration_secs.max(1)),
+                            cov_url.as_deref(),
+                        );
+                        let _ = mpris.set_playback(true, Duration::ZERO);
+                    }
 
                     if self.playing_from_flow {
                         if let Some(pos) = self
@@ -1465,7 +1867,7 @@ impl App {
         }
 
         let cache = Arc::clone(&self.next_prefetch_cache);
-        let mut client = (*self.client).clone();
+        let client = (*self.client).clone();
         let arl_opt = self.config.effective_arl();
         let preferred_quality = self.config.preferred_audio_quality();
 
@@ -1477,7 +1879,7 @@ impl App {
                 && let Some(arl) = arl_opt
                 && !arl.is_empty()
             {
-                let _ = client.login_arl(&arl).await;
+                let _ = client.ensure_authenticated(&arl).await;
             }
 
             if client.is_authenticated() {
@@ -1586,6 +1988,7 @@ impl App {
             Err(e) => {
                 tracing::warn!("Не удалось открыть аудиоустройство CPAL: {e}");
                 self.audio_output = None;
+                self.status_message = Some(format!("Audio device error: {e}"));
             }
         }
 
@@ -1605,7 +2008,7 @@ impl App {
         }
 
         let tx = self.bg_tx.clone();
-        let mut client = (*self.client).clone();
+        let client = (*self.client).clone();
         let arl_opt = self.config.effective_arl();
         let preferred_quality = self.config.preferred_audio_quality();
 
@@ -1628,7 +2031,7 @@ impl App {
                     && let Some(arl) = arl_opt
                     && !arl.is_empty()
                 {
-                    let _ = client.login_arl(&arl).await;
+                    let _ = client.ensure_authenticated(&arl).await;
                 }
 
                 if stop_flag.load(Ordering::Relaxed) || seq_ref.load(Ordering::SeqCst) != req_id {
@@ -1872,6 +2275,7 @@ impl App {
         self.search.loading = true;
         self.search.selected = 0;
         self.search_page_index = 0;
+        self.search_api_offset = 0;
         self.search_end_reached = false;
         self.search_loading_more = false;
 
@@ -1893,14 +2297,14 @@ impl App {
         self.search_page_index = self.search_tracks.len();
 
         let tx = self.bg_tx.clone();
-        let mut client = (*self.client).clone();
+        let client = Arc::clone(&self.client);
         let arl_opt = self.config.effective_arl();
         self.rt.spawn(async move {
             if !client.is_authenticated()
                 && let Some(arl) = arl_opt
                 && !arl.is_empty()
             {
-                let _ = client.login_arl(&arl).await;
+                let _ = client.ensure_authenticated(&arl).await;
             }
             if let Ok(res) = client.search_paged(&q, 0, 30).await {
                 let _ = tx.send(BgEvent::SearchDone(res.data));
@@ -1918,7 +2322,7 @@ impl App {
             return;
         }
         self.search_loading_more = true;
-        let index = self.search_page_index;
+        let index = self.search_api_offset;
         let tx = self.bg_tx.clone();
         let client = Arc::clone(&self.client);
 
@@ -1934,13 +2338,53 @@ impl App {
     }
 
     fn current_clock_hhmm() -> String {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let hours = (secs / 3600) % 24;
-        let mins = (secs / 60) % 60;
-        format!("{hours:02}:{mins:02}")
+        static CACHE: std::sync::OnceLock<Mutex<(Instant, String)>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new((
+                Instant::now() - Duration::from_secs(60),
+                String::from("00:00"),
+            ))
+        });
+        if let Ok(mut guard) = cache.lock() {
+            if guard.0.elapsed() >= Duration::from_secs(15) {
+                let hhmm = std::process::Command::new("date")
+                    .arg("+%H:%M")
+                    .output()
+                    .ok()
+                    .and_then(|out| {
+                        if out.status.success() {
+                            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if s.len() == 5 && s.as_bytes()[2] == b':' {
+                                return Some(s);
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| {
+                        let secs = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+                    });
+                *guard = (Instant::now(), hhmm);
+            }
+            return guard.1.clone();
+        }
+        String::from("00:00")
+    }
+
+    fn display_width(text: &str) -> usize {
+        text.chars()
+            .map(|c| {
+                let cp = c as u32;
+                if cp >= 0x1F300 || (0x2600..=0x27BF).contains(&cp) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum()
     }
 
     fn draw_top_bar(&self, buf: &mut Buffer, area: Rect) {
@@ -1957,9 +2401,51 @@ impl App {
             .bg(theme::color_from_hex(theme::BG_TERMINAL))
             .bold();
 
+        let lang = self.config.language;
+        let vol_pct = (self.volume * 100.0).round() as i32;
+        let clock = Self::current_clock_hhmm();
+        let full_status = if let Some(ref u) = self.user_label {
+            format!("{} ({u})", lang.online())
+        } else if self.client.is_authenticated() {
+            lang.online().to_string()
+        } else {
+            lang.guest().to_string()
+        };
+        let short_status = if self.user_label.is_some() || self.client.is_authenticated() {
+            lang.online()
+        } else {
+            lang.guest()
+        };
+        let full_right = format!("{full_status} | VOL {vol_pct}% | {clock}");
+        let compact_right = format!("{short_status} {vol_pct}% {clock}");
+
+        let tabs = lang.tabs();
+        let full_tabs_w: usize = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("[{}]{n}", i + 1).chars().count() + 2)
+            .sum();
+
+        let (right_cluster, tab_gap) =
+            if (area.width as usize) > 12 + full_tabs_w + full_right.chars().count() {
+                (full_right, 2usize)
+            } else if (area.width as usize) > 12 + full_tabs_w + compact_right.chars().count() {
+                (compact_right, 1usize)
+            } else {
+                (format!("{vol_pct}% {clock}"), 1usize)
+            };
+
+        let cluster_len = right_cluster.chars().count();
+        let right_start = if (area.width as usize) > cluster_len + 12 {
+            let rx = area.right().saturating_sub(cluster_len as u16);
+            buf.set_string(rx, y, &right_cluster, dim_style);
+            rx as usize
+        } else {
+            area.right() as usize
+        };
+
         buf.set_string(area.left(), y, "DEEZER-TUI", title_style);
 
-        let tabs = ["Now Playing", "Search", "Library", "Flow", "Settings"];
         let mut x = (area.left() as usize) + 12;
         for (i, name) in tabs.iter().enumerate() {
             let tab_num = (i + 1) as u8;
@@ -1968,27 +2454,17 @@ impl App {
             } else {
                 dim_style
             };
-            let label = format!("[{tab_num}]{name}");
-            if x + label.len() < area.right() as usize {
+            let full_label = format!("[{tab_num}]{name}");
+            let label = if x + full_label.chars().count() < right_start {
+                full_label
+            } else {
+                format!("[{tab_num}]")
+            };
+            let len = label.chars().count();
+            if x + len < right_start {
                 buf.set_string(x as u16, y, label.as_str(), style);
             }
-            x += label.len() + 2;
-        }
-
-        let status = if let Some(ref u) = self.user_label {
-            format!("ONLINE ({u})")
-        } else if self.client.is_authenticated() {
-            "ONLINE".to_string()
-        } else {
-            "GUEST".to_string()
-        };
-        let vol_pct = (self.volume * 100.0).round() as i32;
-        let clock = Self::current_clock_hhmm();
-        let right_cluster = format!("{status} | VOL {vol_pct}% | {clock}");
-        let cluster_len = right_cluster.chars().count();
-        if (area.width as usize) > cluster_len + 12 {
-            let rx = area.right().saturating_sub(cluster_len as u16);
-            buf.set_string(rx, y, &right_cluster, dim_style);
+            x += len + tab_gap;
         }
     }
 
@@ -1996,6 +2472,7 @@ impl App {
         if area.width < 4 || area.height < 2 {
             return;
         }
+        let lang = self.config.language;
         let header_style = Style::default()
             .fg(theme::color_from_hex(theme::GRAD_END))
             .bold();
@@ -2009,60 +2486,24 @@ impl App {
         buf.set_string(
             area.x,
             area.y,
-            "NAVIGATION [S]".chars().take(max_w).collect::<String>(),
+            lang.nav_header().chars().take(max_w).collect::<String>(),
             header_style,
         );
 
-        let nav_items: [(u8, &str); 5] = [
-            (1, "[1] Now Playing"),
-            (2, "[2] Search"),
-            (3, "[3] Library"),
-            (4, "[4] Flow"),
-            (5, "[5] Settings"),
-        ];
-
-        let mut y = area.y + 1;
-        for (tab_id, label) in nav_items {
+        let tabs = lang.tabs();
+        for (y, (idx, name)) in (area.y + 1..).zip(tabs.iter().enumerate()) {
             if y >= area.bottom() {
                 break;
             }
+            let tab_id = (idx + 1) as u8;
             let is_active = self.active_tab == tab_id;
-            let line = format!("{} {}", if is_active { "▶" } else { " " }, label);
+            let line = format!("{} [{tab_id}] {name}", if is_active { "▶" } else { " " });
             buf.set_string(
                 area.x,
                 y,
                 line.chars().take(max_w).collect::<String>(),
                 if is_active { active_style } else { normal_style },
             );
-            y += 1;
-
-            if tab_id == 3 {
-                let visible_pl = self.library.playlists.len().min(6);
-                for (idx, pl) in self.library.playlists.iter().take(visible_pl).enumerate() {
-                    if y >= area.bottom() {
-                        break;
-                    }
-                    let prefix = if idx + 1 == visible_pl {
-                        "    └─ "
-                    } else {
-                        "    ├─ "
-                    };
-                    let pl_line = format!("{prefix}{}", pl.title);
-                    let pl_style = if self.active_tab == 3 && idx == self.library.selected_playlist
-                    {
-                        active_style
-                    } else {
-                        dim_style
-                    };
-                    buf.set_string(
-                        area.x,
-                        y,
-                        pl_line.chars().take(max_w).collect::<String>(),
-                        pl_style,
-                    );
-                    y += 1;
-                }
-            }
         }
 
         let sep_x = area.right().saturating_sub(1);
@@ -2137,13 +2578,79 @@ impl App {
         }
     }
 
+    fn help_lines(&self) -> Vec<String> {
+        let strip_arrows = |s: &str| {
+            s.trim()
+                .trim_start_matches('◄')
+                .trim_end_matches('►')
+                .trim()
+                .to_string()
+        };
+        let lang = self.config.language;
+        let scale = self.config.effective_spectrum_scale().label();
+        let spread = strip_arrows(&self.settings.spectrum_spread_label());
+        let rows = strip_arrows(&self.settings.spectrum_rows_label());
+        let abs_w = strip_arrows(&self.settings.spectrum_abs_window_label());
+        let resp = strip_arrows(&self.settings.spectrum_response_label());
+        let vol_pct = (self.volume * 100.0).round() as i32;
+        match lang {
+            Language::En => vec![
+                "Space          Play / Pause".into(),
+                "n / >, p / <   Next / Previous track".into(),
+                "← / →          Seek ∓5 s (or switch pane/setting)".into(),
+                "+ / -          Volume ±5%".into(),
+                "1-5 / F1-F5    Switch tabs (Now, Search, Lib, Flow, Settings)".into(),
+                "/              Focus search input".into(),
+                "↑ / ↓, j / k   Navigate lists & settings".into(),
+                "PgUp / PgDn    Scroll ±10 rows (load more in Search)".into(),
+                "m              Track Menu (favorite, playlist, mix, info)".into(),
+                "f / g          Flow Modes (on Search: f focuses input)".into(),
+                "a / d (Lib)    Add to playlist / Remove track".into(),
+                "o / r (Lib)    Cycle sort column / Flip sort direction".into(),
+                "h / l / Tab    Switch Library pane (Playlists <-> Tracks)".into(),
+                "y / s / v      Toggle Lyrics / Sidebar / Spectrum".into(),
+                "i / L / ,      Track Info / Edit ARL / Settings".into(),
+                "? / q          This Help / Quit".into(),
+                format!("--- Scale: {scale} | Window: {abs_w}"),
+                format!("--- Spread: {spread} | Resp: {resp}"),
+                format!(
+                    "--- Rows: {rows} | Quality: {} | Vol: {vol_pct}%",
+                    self.config.preferred_quality
+                ),
+            ],
+            Language::Ru => vec![
+                "Space          Пауза / Воспроизведение".into(),
+                "n / >, p / <   Следующий / Предыдущий трек".into(),
+                "← / →          Перемотка ∓5 с (или панель/настройка)".into(),
+                "+ / -          Громкость ±5%".into(),
+                "1-5 / F1-F5    Вкладки (Сейчас, Поиск, Медиатека, Поток, Настр.)".into(),
+                "/              Фокус строки поиска".into(),
+                "↑ / ↓, j / k   Навигация по спискам и настройкам".into(),
+                "PgUp / PgDn    Прокрутка ±10 строк (догрузка в Поиске)".into(),
+                "m              Меню трека (избранное, плейлист, микс, инфо)".into(),
+                "f / g          Режимы Flow (в Поиске f — ввод)".into(),
+                "a / d (Мед.)   Добавить в плейлист / Удалить трек".into(),
+                "o / r (Мед.)   Сортировка колонки / Направление".into(),
+                "h / l / Tab    Панель Медиатеки (Плейлисты <-> Треки)".into(),
+                "y / s / v      Текст песни / Сайдбар / Спектр".into(),
+                "i / L / ,      Инфо о треке / Ввод ARL / Настройки".into(),
+                "? / q          Справка / Выход".into(),
+                format!("--- Спектр: {scale} | Окно: {abs_w}"),
+                format!("--- Сглаж.: {spread} | Отклик: {resp}"),
+                format!(
+                    "--- Строки: {rows} | Качество: {} | Громк.: {vol_pct}%",
+                    self.config.preferred_quality
+                ),
+            ],
+        }
+    }
+
     fn draw_bottom_bar(&self, buf: &mut Buffer, area: Rect) {
         let y = area.bottom() - 1;
         let style = Style::default()
             .fg(theme::color_from_hex(theme::TEXT_SECONDARY))
             .bg(theme::color_from_hex(theme::BG_TERMINAL));
-        let hotkeys =
-            "q quit | 1-5 views | [/] search | [y] lyrics | [m] track menu | [f] flow modes | [o/r] sort | [i] info | [s] sidebar | [v] spectrum";
+        let hotkeys = self.config.language.bottom_hotkeys();
         let truncated: String = hotkeys.chars().take(area.width as usize).collect();
         buf.set_string(area.left(), y, &truncated, style);
 
@@ -2155,7 +2662,7 @@ impl App {
                 .bg(theme::color_from_hex(theme::GRAD_END))
                 .bold();
             let toast_text = format!(" {msg} ");
-            let tw = toast_text.chars().count() as u16;
+            let tw = Self::display_width(&toast_text) as u16;
             if tw < area.width {
                 let tx = area.right().saturating_sub(tw);
                 buf.set_string(tx, y, &toast_text, toast_style);
@@ -2237,7 +2744,22 @@ impl App {
                     let my = inner.y + (inner.height - mh) / 2;
                     let m_area = Rect::new(mx, my, mw, mh);
                     (&Modal::new(
-                        "TRACK & STREAM INFO [i / Esc to close]",
+                        self.config.language.track_info_title(),
+                        lines,
+                        usize::MAX,
+                    ))
+                        .render(m_area, buf);
+                }
+
+                if self.show_help_modal {
+                    let lines = self.help_lines();
+                    let mw = 72.min(inner.width).max(3);
+                    let mh = (lines.len() as u16 + 3).clamp(6, inner.height.saturating_sub(1).max(3));
+                    let mx = inner.x + (inner.width.saturating_sub(mw)) / 2;
+                    let my = inner.y + (inner.height.saturating_sub(mh)) / 2;
+                    let m_area = Rect::new(mx, my, mw, mh);
+                    (&Modal::new(
+                        self.config.language.help_title(),
                         lines,
                         usize::MAX,
                     ))
@@ -2264,6 +2786,7 @@ impl App {
                 }
 
                 if self.show_track_menu {
+                    let lang = self.config.language;
                     let target_name = self
                         .track_menu_target
                         .as_ref()
@@ -2274,21 +2797,13 @@ impl App {
                         .as_ref()
                         .map(|t| self.is_track_favorite(&t.track_id))
                         .unwrap_or(false);
-                    let fav_opt = if is_fav {
-                        "💔  Удалить из Любимых треков"
-                    } else {
-                        "❤️   Добавить в Любимые треки"
-                    };
-                    let options = vec![
-                        fav_opt.to_string(),
-                        "➕  Добавить в плейлист...".to_string(),
-                        "📻  Запустить Микс по треку".to_string(),
-                        "ℹ️   Информация о треке и потоке".to_string(),
-                        "✕   Закрыть меню [Esc]".to_string(),
-                    ];
-                    let title = format!(" МЕНЮ ТРЕКА: {target_name} ");
-                    let mw = (title.chars().count() as u16 + 6).min(inner.width).max(48);
-                    let mh = (options.len() as u16 + 3).min(inner.height).max(5);
+                    let options = lang.track_menu_options(is_fav);
+                    let title = lang.track_menu_title(&target_name);
+                    let mw = (title.chars().count() as u16 + 8)
+                        .max(48)
+                        .min(inner.width)
+                        .max(3);
+                    let mh = (options.len() as u16 + 3).min(inner.height).max(3);
                     let mx = inner.x + (inner.width.saturating_sub(mw)) / 2;
                     let my = inner.y + (inner.height.saturating_sub(mh)) / 2;
                     let m_area = Rect::new(mx, my, mw, mh);
@@ -2296,20 +2811,30 @@ impl App {
                 }
 
                 if self.show_playlist_picker {
+                    let lang = self.config.language;
+                    let tracks_word = lang.tracks_word();
                     let rows: Vec<String> = self
                         .library
                         .playlists
                         .iter()
                         .enumerate()
-                        .map(|(i, p)| format!("{}. {} ({} треков)", i + 1, p.title, p.num_tracks))
+                        .map(|(i, p)| {
+                            format!(
+                                "{}. {} ({} {tracks_word})",
+                                i + 1,
+                                p.title,
+                                p.tracks.len().max(p.num_tracks as usize)
+                            )
+                        })
                         .collect();
                     let mw = 56.min(inner.width).max(3);
-                    let mh = (rows.len() as u16 + 3).clamp(5, inner.height.saturating_sub(2));
+                    let mh = (rows.len() as u16 + 3)
+                        .clamp(5, inner.height.saturating_sub(2).max(3));
                     let mx = inner.x + (inner.width.saturating_sub(mw)) / 2;
                     let my = inner.y + (inner.height.saturating_sub(mh)) / 2;
                     let m_area = Rect::new(mx, my, mw, mh);
                     (&Modal::new(
-                        " ВЫБЕРИТЕ ПЛЕЙЛИСТ [Enter: Добавить, Esc: Отмена] ",
+                        lang.choose_playlist_title(),
                         rows,
                         self.playlist_picker_selected,
                     ))
@@ -2322,12 +2847,13 @@ impl App {
                         .map(|(label, _, _, _)| label.to_string())
                         .collect();
                     let mw = 64.min(inner.width).max(3);
-                    let mh = (rows.len() as u16 + 3).clamp(6, inner.height.saturating_sub(2));
+                    let mh = (rows.len() as u16 + 3)
+                        .clamp(6, inner.height.saturating_sub(2).max(3));
                     let mx = inner.x + (inner.width.saturating_sub(mw)) / 2;
                     let my = inner.y + (inner.height.saturating_sub(mh)) / 2;
                     let m_area = Rect::new(mx, my, mw, mh);
                     (&Modal::new(
-                        " FLOW MODE [Enter: start, Esc: cancel] ",
+                        self.config.language.flow_mode_modal_title(),
                         rows,
                         self.flow_mode_selected,
                     ))
@@ -2410,6 +2936,16 @@ impl App {
             match k.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('I') => {
                     self.show_track_info_modal = false;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        if self.show_help_modal {
+            match k.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => {
+                    self.show_help_modal = false;
                 }
                 _ => {}
             }
@@ -2633,8 +3169,11 @@ impl App {
                     self.track_menu_selected = 0;
                     self.show_track_menu = true;
                 } else {
-                    self.set_toast("No track selected for the menu");
+                    self.set_toast(self.config.language.toast_no_track());
                 }
+            }
+            KeyCode::Char('?') => {
+                self.show_help_modal = !self.show_help_modal;
             }
             KeyCode::Char('q') => self.running = false,
             KeyCode::Char('1') => self.active_tab = 1,
@@ -2669,14 +3208,8 @@ impl App {
                 self.settings.selected_row = 1;
                 self.settings.editing_arl = true;
             }
-            KeyCode::Char('l') => {
-                if self.active_tab == 3 && !self.library.show_choose_modal {
-                    self.library.focus = LibraryFocus::Tracks;
-                } else {
-                    self.sync_settings_view();
-                    self.active_tab = 5;
-                    self.settings.selected_row = 1;
-                }
+            KeyCode::Char('l') if self.active_tab == 3 && !self.library.show_choose_modal => {
+                self.library.focus = LibraryFocus::Tracks;
             }
             KeyCode::Char('h') if self.active_tab == 3 && !self.library.show_choose_modal => {
                 self.library.focus = LibraryFocus::Playlists;
@@ -2685,6 +3218,13 @@ impl App {
                 self.library.modal_selected = self.library.selected_playlist;
                 self.library.show_choose_modal = !self.library.show_choose_modal;
             }
+            KeyCode::Char('d')
+                if self.active_tab == 3
+                    && !self.library.show_choose_modal
+                    && self.library.focus == LibraryFocus::Tracks =>
+            {
+                self.spawn_remove_selected_from_library();
+            }
             KeyCode::Char(' ') => self.toggle_play_pause(),
             KeyCode::Char('n') | KeyCode::Char('>') => self.play_next_in_queue(),
             KeyCode::Char('p') | KeyCode::Char('<') => self.play_prev_in_queue(),
@@ -2692,38 +3232,76 @@ impl App {
             KeyCode::Char('s') | KeyCode::Char('S') => self.toggle_sidebar(),
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.volume = (self.volume + 0.05).min(1.0);
+                self.config.volume = self.volume;
                 if let Some(ref out) = self.audio_output {
                     out.set_volume(self.volume);
                 }
-                if let Some(ref mpris) = self.mpris {
+                if self.mpris_attached
+                    && let Some(ref mpris) = self.mpris
+                {
                     let _ = mpris.set_volume(f64::from(self.volume));
                 }
+                self.save_config();
             }
             KeyCode::Char('-') => {
                 self.volume = (self.volume - 0.05).max(0.0);
+                self.config.volume = self.volume;
                 if let Some(ref out) = self.audio_output {
                     out.set_volume(self.volume);
                 }
-                if let Some(ref mpris) = self.mpris {
+                if self.mpris_attached
+                    && let Some(ref mpris) = self.mpris
+                {
                     let _ = mpris.set_volume(f64::from(self.volume));
                 }
+                self.save_config();
             }
-            KeyCode::Up => self.navigate_up(),
-            KeyCode::Down => self.navigate_down(),
+            KeyCode::Up | KeyCode::Char('k') => self.navigate_up(),
+            KeyCode::Down | KeyCode::Char('j') => self.navigate_down(),
             KeyCode::PageDown => {
-                if self.active_tab == 2 && !self.search.rows.is_empty() {
-                    self.search.selected =
-                        (self.search.selected + 10).min(self.search.rows.len().saturating_sub(1));
-                    if self.search.selected + 5 >= self.search.rows.len() {
-                        self.spawn_load_more_search();
+                match self.active_tab {
+                    2 if !self.search.rows.is_empty() => {
+                        self.search.selected = (self.search.selected + 10)
+                            .min(self.search.rows.len().saturating_sub(1));
+                        if self.search.selected + 5 >= self.search.rows.len() {
+                            self.spawn_load_more_search();
+                        }
                     }
+                    3 if !self.library.show_choose_modal
+                        && self.library.focus == LibraryFocus::Tracks =>
+                    {
+                        if let Some(entry) = self.library.playlists.get(self.library.selected_playlist)
+                            && !entry.tracks.is_empty()
+                        {
+                            self.library.selected_track = (self.library.selected_track + 10)
+                                .min(entry.tracks.len().saturating_sub(1));
+                        }
+                    }
+                    4 if !self.flow_lyrics.flow.is_empty() => {
+                        self.flow_lyrics.selected_flow = (self.flow_lyrics.selected_flow + 10)
+                            .min(self.flow_lyrics.flow.len().saturating_sub(1));
+                        if self.flow_lyrics.selected_flow + 3 >= self.flow_lyrics.flow.len() {
+                            self.spawn_fetch_more_flow();
+                        }
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::PageUp => {
-                if self.active_tab == 2 && !self.search.rows.is_empty() {
+            KeyCode::PageUp => match self.active_tab {
+                2 => {
                     self.search.selected = self.search.selected.saturating_sub(10);
                 }
-            }
+                3 if !self.library.show_choose_modal
+                    && self.library.focus == LibraryFocus::Tracks =>
+                {
+                    self.library.selected_track = self.library.selected_track.saturating_sub(10);
+                }
+                4 => {
+                    self.flow_lyrics.selected_flow =
+                        self.flow_lyrics.selected_flow.saturating_sub(10);
+                }
+                _ => {}
+            },
             KeyCode::Left => self.navigate_left(),
             KeyCode::Right => self.navigate_right(),
             KeyCode::Enter => self.press_enter(),
@@ -2735,11 +3313,12 @@ impl App {
 
     fn handle_events(&mut self) -> Result<()> {
         use crossterm::event::{self, Event, KeyEventKind};
-        if let Ok(true) = event::poll(Duration::from_nanos(0))
-            && let Ok(Event::Key(k)) = event::read()
-            && k.kind == KeyEventKind::Press
-        {
-            self.handle_key_event(k)?;
+        while let Ok(true) = event::poll(Duration::from_nanos(0)) {
+            if let Ok(Event::Key(k)) = event::read()
+                && k.kind == KeyEventKind::Press
+            {
+                self.handle_key_event(k)?;
+            }
         }
         Ok(())
     }
@@ -2751,6 +3330,11 @@ impl App {
         self.library.player.paused = new_paused;
         self.flow_lyrics.paused = new_paused;
         self.paused_flag.store(new_paused, Ordering::SeqCst);
+        if self.mpris_attached
+            && let Some(ref mpris) = self.mpris
+        {
+            let _ = mpris.set_playback(!new_paused, Duration::from_secs(self.elapsed_secs()));
+        }
     }
 
     pub fn toggle_spectrum(&mut self) {
@@ -2873,6 +3457,11 @@ impl App {
         let pos_ms = target_secs * 1000;
         self.now_playing.position_ms = pos_ms;
         self.flow_lyrics.position_ms = pos_ms;
+        if self.mpris_attached
+            && let Some(ref mpris) = self.mpris
+        {
+            let _ = mpris.set_playback(!self.now_playing.paused, Duration::from_secs(target_secs));
+        }
     }
 
     fn adjust_setting(&mut self, forward: bool) {
@@ -2905,6 +3494,10 @@ impl App {
             }
             8 => {
                 self.cycle_spectrum_response(forward);
+            }
+            9 => {
+                let next_lang = self.settings.cycle_language();
+                self.apply_language(next_lang);
             }
             _ => {}
         }
@@ -3004,7 +3597,9 @@ impl App {
                     self.spawn_fetch_more_flow();
                 }
             }
-            5 if self.settings.selected_row < 8 => self.settings.selected_row += 1,
+            5 if self.settings.selected_row + 1 < Settings::TOTAL_ROWS => {
+                self.settings.selected_row += 1;
+            }
             _ => {}
         }
     }
@@ -3070,19 +3665,34 @@ impl App {
                     let src_pl = self.library.selected_playlist;
                     let src_tr = self.library.selected_track;
                     let dst_pl = self.library.modal_selected;
-                    let cloned_row = self
+                    let track_opt = self.library_tracks.get(src_tr).cloned().or_else(|| {
+                        self.library
+                            .playlists
+                            .get(src_pl)
+                            .and_then(|p| p.tracks.get(src_tr))
+                            .map(|row| TrackData {
+                                track_id: if !row.track_id.is_empty() && row.track_id != "0" {
+                                    row.track_id.clone()
+                                } else {
+                                    self.find_cached_track_id(&row.track, &row.artist)
+                                        .unwrap_or_else(|| "0".into())
+                                },
+                                title: row.track.clone(),
+                                artist: row.artist.clone(),
+                                album: row.album.clone(),
+                                duration: row.time.clone(),
+                                ..Default::default()
+                            })
+                    });
+                    let target_info = self
                         .library
                         .playlists
-                        .get(src_pl)
-                        .and_then(|p| p.tracks.get(src_tr))
-                        .cloned();
-                    if let Some(row) = cloned_row
-                        && let Some(target) = self.library.playlists.get_mut(dst_pl)
-                    {
-                        target.tracks.push(row);
-                        target.num_tracks = target.tracks.len() as u64;
-                    }
+                        .get(dst_pl)
+                        .map(|p| (p.id.clone(), p.title.clone()));
                     self.library.show_choose_modal = false;
+                    if let (Some(track), Some((pl_id, pl_title))) = (track_opt, target_info) {
+                        self.spawn_add_to_playlist(pl_id, pl_title, track);
+                    }
                 } else if self.library.focus == LibraryFocus::Playlists {
                     if let Some(pl_id) = self
                         .library
@@ -3104,8 +3714,14 @@ impl App {
                     .get(self.library.selected_playlist)
                     .and_then(|p| p.tracks.get(self.library.selected_track))
                 {
+                    let real_tid = if !row.track_id.is_empty() && row.track_id != "0" {
+                        row.track_id.clone()
+                    } else {
+                        self.find_cached_track_id(&row.track, &row.artist)
+                            .unwrap_or_else(|| "0".into())
+                    };
                     let track = TrackData {
-                        track_id: "0".into(),
+                        track_id: real_tid,
                         title: row.track.clone(),
                         artist: row.artist.clone(),
                         album: row.album.clone(),
@@ -3156,6 +3772,8 @@ impl App {
             self.show_arl_modal = false;
         } else if self.show_track_info_modal {
             self.show_track_info_modal = false;
+        } else if self.show_help_modal {
+            self.show_help_modal = false;
         } else if self.search_input_focused {
             self.set_search_input_focus(false);
         } else if self.library.show_choose_modal {
@@ -3259,18 +3877,21 @@ mod tests {
         app.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap();
         assert_eq!(
             app.config.effective_spectrum_scale(),
+            SpectrumScale::TrackPeak
+        );
+        assert_eq!(app.cavacore.scale_mode(), SpectrumScale::TrackPeak);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        assert_eq!(
+            app.config.effective_spectrum_scale(),
             SpectrumScale::FramePeak
         );
         assert_eq!(app.cavacore.scale_mode(), SpectrumScale::FramePeak);
 
-        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
-        assert_eq!(app.config.effective_spectrum_scale(), SpectrumScale::Legacy);
-        assert_eq!(app.cavacore.scale_mode(), SpectrumScale::Legacy);
-
         app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)).unwrap();
         assert_eq!(
             app.config.effective_spectrum_scale(),
-            SpectrumScale::FramePeak
+            SpectrumScale::TrackPeak
         );
 
         app.settings.selected_row = 5;
@@ -3295,13 +3916,13 @@ mod tests {
 
         app.settings.selected_row = 7;
         app.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap();
-        assert_eq!(app.config.effective_spectrum_abs_db_window(), 90.0);
+        assert_eq!(app.config.effective_spectrum_abs_db_window(), 50.0);
         assert!(
-            (app.cavacore.abs_window() - 90.0).abs() < 1e-3,
+            (app.cavacore.abs_window() - 50.0).abs() < 1e-3,
             "окно контраста применяется к Cavacore сразу"
         );
         app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)).unwrap();
-        assert_eq!(app.config.effective_spectrum_abs_db_window(), 70.0);
+        assert_eq!(app.config.effective_spectrum_abs_db_window(), 40.0);
 
         app.settings.selected_row = 8;
         app.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap();
@@ -3310,6 +3931,13 @@ mod tests {
         app.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap();
         assert!(!app.config.effective_spectrum_fast_response());
         assert_eq!(app.cavacore.response(), SpectrumResponse::Cava);
+
+        app.settings.selected_row = 9;
+        app.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.config.language, Language::Ru);
+        assert_eq!(app.settings.language, Language::Ru);
+        app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.config.language, Language::En);
     }
 
     #[test]
@@ -3540,12 +4168,19 @@ mod tests {
     fn track_context_menu_opens_navigates_and_toggles_favorite() {
         let mut app = App::new();
         app.active_tab = 1;
-        app.current_track = Some(TrackData {
+        let track = TrackData {
             track_id: "42".into(),
             title: "Test Track".into(),
             artist: "Test Artist".into(),
             ..Default::default()
-        });
+        };
+        app.current_track = Some(track.clone());
+        app.library.playlists = vec![PlaylistEntry {
+            id: "fav".into(),
+            title: "Favorites".into(),
+            num_tracks: 0,
+            tracks: Vec::new(),
+        }];
 
         // Открытие меню по 'm'
         app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE))
@@ -3561,13 +4196,37 @@ mod tests {
             .unwrap();
         assert_eq!(app.track_menu_selected, 0);
 
-        // Добавление в избранное по Enter
+        // Без ARL Enter предупреждает, не делая ложного добавления
         assert!(!app.is_track_favorite("42"));
         app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         assert!(!app.show_track_menu);
-        assert!(app.is_track_favorite("42"));
+        assert!(!app.is_track_favorite("42"));
         assert!(app.toast_message.is_some());
+
+        // Ошибка API не добавляет трек и показывает ошибку
+        app.bg_tx
+            .send(BgEvent::FavoriteToggleResult {
+                track: track.clone(),
+                make_favorite: true,
+                result: Err("API error".into()),
+            })
+            .unwrap();
+        app.poll_bg_events();
+        assert!(!app.is_track_favorite("42"));
+
+        // Успешный ответ API обновляет favorite_ids, favorite_tracks и кэш "fav"
+        app.bg_tx
+            .send(BgEvent::FavoriteToggleResult {
+                track,
+                make_favorite: true,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_bg_events();
+        assert!(app.is_track_favorite("42"));
+        assert_eq!(app.library.playlists[0].num_tracks, 1);
+        assert_eq!(app.playlist_tracks_cache["fav"].len(), 1);
 
         // Повторное открытие и закрытие по Esc
         app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE))
@@ -3582,13 +4241,14 @@ mod tests {
     fn playlist_picker_modal_and_add_to_playlist() {
         let mut app = App::new();
         app.active_tab = 1;
-        app.current_track = Some(TrackData {
+        let track = TrackData {
             track_id: "99".into(),
             title: "Song 99".into(),
             artist: "Artist 99".into(),
             album: "Album 99".into(),
             ..Default::default()
-        });
+        };
+        app.current_track = Some(track.clone());
         app.library.playlists = vec![PlaylistEntry {
             id: "pl_1".into(),
             title: "Road Trip".into(),
@@ -3599,7 +4259,7 @@ mod tests {
         // Открываем меню трека
         app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE))
             .unwrap();
-        // Переходим на пункт 1: "Добавить в плейлист..."
+        // Переходим на пункт 1: "Add to playlist..."
         app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
             .unwrap();
         app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -3613,8 +4273,25 @@ mod tests {
         app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         assert!(!app.show_playlist_picker);
+
+        // Эмулируем успешный ответ сервера — обновляются и UI, и playlist_tracks_cache
+        app.bg_tx
+            .send(BgEvent::PlaylistAddResult {
+                playlist_id: "pl_1".into(),
+                playlist_title: "Road Trip".into(),
+                track,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_bg_events();
         assert_eq!(app.library.playlists[0].num_tracks, 1);
         assert_eq!(app.library.playlists[0].tracks[0].track, "Song 99");
+        assert_eq!(app.playlist_tracks_cache["pl_1"].len(), 1);
+
+        // Сортировка не должна затереть добавленный трек
+        app.library.cycle_sort_by();
+        app.resort_active_library_playlist();
+        assert_eq!(app.library.playlists[0].tracks.len(), 1);
     }
 
     #[test]
@@ -3756,7 +4433,9 @@ mod tests {
             album: "НА ТАРАН!".into(),
             ..Default::default()
         };
+        app.favorite_tracks.push(favorite_track.clone());
         app.library_tracks.push(favorite_track.clone());
+        app.sync_favorites_views();
 
         // 1. Прямой вызов search_local_tracks с дефисом
         let matches = app.search_local_tracks("Перекуп - BRUTALLIZM");
@@ -3828,5 +4507,109 @@ mod tests {
         assert_eq!(app.search.rows.len(), 11);
         assert_eq!(app.search.rows[10].track_id, "id_10");
         assert_eq!(app.search_page_index, 11);
+    }
+
+    #[test]
+    fn favorites_stay_accurate_across_playlist_switches() {
+        let mut app = App::new();
+        let fav = TrackData {
+            track_id: "fav_1".into(),
+            title: "Fav Song".into(),
+            ..Default::default()
+        };
+        let other = TrackData {
+            track_id: "pl_9".into(),
+            title: "Other Song".into(),
+            ..Default::default()
+        };
+        app.favorite_tracks = vec![fav.clone()];
+        app.library.playlists = vec![
+            PlaylistEntry {
+                id: "fav".into(),
+                title: "Favorites".into(),
+                num_tracks: 1,
+                tracks: Vec::new(),
+            },
+            PlaylistEntry {
+                id: "pl_a".into(),
+                title: "Workout".into(),
+                num_tracks: 1,
+                tracks: Vec::new(),
+            },
+        ];
+        app.sync_favorites_views();
+
+        // Переключаемся на обычный плейлист Workout
+        app.library.selected_playlist = 1;
+        app.apply_playlist_tracks("pl_a", vec![other]);
+
+        assert!(app.is_track_favorite("fav_1"));
+        assert!(!app.is_track_favorite("pl_9"));
+    }
+
+    #[test]
+    fn top_bar_80x24_does_not_overwrite_tabs_and_help_opens_on_question_mark() {
+        let mut app = App::new();
+        app.user_label = Some("krotofilmaxgame".into());
+        app.active_tab = 3;
+        let terminal = render_ui(&app, 80, 24);
+        assert!(row_has(&terminal, 0, "[1]"));
+        assert!(row_has(&terminal, 0, "[3]"));
+        assert!(row_has(&terminal, 0, "[5]"));
+        assert!(screen_has(&terminal, "My Mix"));
+
+        app.config.sidebar_collapsed = true;
+        let wide_lib = render_ui(&app, 80, 24);
+        assert!(screen_has(&wide_lib, "PLAYLISTS"));
+        app.config.sidebar_collapsed = false;
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.show_help_modal);
+        let help_term = render_ui(&app, 80, 24);
+        assert!(screen_has(&help_term, "HELP & KEYBINDINGS"));
+
+        // j/k navigation works in Settings
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        app.active_tab = 5;
+        app.settings.selected_row = 0;
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.settings.selected_row, 1);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.settings.selected_row, 0);
+    }
+
+    #[test]
+    fn playlist_add_to_unloaded_playlist_preserves_count_and_does_not_truncate_cache() {
+        let mut app = App::new();
+        app.library.playlists = vec![PlaylistEntry {
+            id: "pl_unloaded".into(),
+            title: "My Playlist".into(),
+            num_tracks: 8,
+            tracks: Vec::new(),
+        }];
+        let track = TrackData {
+            track_id: "555".into(),
+            title: "Added Track".into(),
+            ..Default::default()
+        };
+        app.bg_tx
+            .send(BgEvent::PlaylistAddResult {
+                playlist_id: "pl_unloaded".into(),
+                playlist_title: "My Playlist".into(),
+                track,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_bg_events();
+
+        assert_eq!(app.library.playlists[0].num_tracks, 9);
+        assert!(
+            !app.playlist_tracks_cache.contains_key("pl_unloaded"),
+            "must not poison cache with a 1-track partial list before full load"
+        );
     }
 }

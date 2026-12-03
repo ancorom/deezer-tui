@@ -690,6 +690,15 @@ impl Cavacore {
         self.frame_ref = 0.0;
     }
 
+    /// Сбрасывает накопленный автогейн и пиковые ориентиры при смене трека,
+    /// сохраняя текущую плавность затухания без резкого скачка в ноль.
+    pub fn reset_track_gain(&mut self) {
+        self.sensitivity = 1.0;
+        self.band_ref.fill(0.0);
+        self.slow_peak = 0.0;
+        self.frame_ref = 0.0;
+    }
+
     /// Пересчитывает веса пространственного фильтра; выключенный фильтр даёт веса 1.0
     /// (в цикле распространения он тогда не участвует).
     fn rebuild_spread_weights(&mut self) {
@@ -895,12 +904,11 @@ impl Cavacore {
                 let val = if lin <= ABS_SILENCE_FLOOR {
                     0.0
                 } else {
-                    (20.0 * lin.log10() + self.abs_window) / self.abs_window
+                    ((20.0 * lin.log10() + self.abs_window) / self.abs_window).max(0.0)
                 };
-                // Высоту здесь не обрезаем до 1.0: в дефолте cava значения выше единицы
-                // доходят до сглаживания, и именно там переполнение (`mem > 1`) заставляет
-                // общий `sens` падать. С обрезкой до единицы переполнение невозможно, sens
-                // растёт бесконечно, и вся картина прилипает к потолку.
+                // Высоту здесь не обрезаем сверху до 1.0: в дефолте cava значения выше
+                // единицы доходят до сглаживания, и переполнение (`mem > 1`) снижает `sens`.
+                // Снизу клампим в 0.0, чтобы тихие полосы (< -abs_window) не уходили в минус.
                 self.raw_bars[n] = val * self.sensitivity;
                 continue;
             }
@@ -1583,6 +1591,24 @@ mod tests {
             cava.sensitivity < raised * 0.7,
             "громкий участок должен вернуть чувствительность вниз: {raised} -> {}",
             cava.sensitivity
+        );
+    }
+
+    #[test]
+    fn absolute_40db_never_produces_negative_bars_on_quiet_signal() {
+        let sr = 44_100.0;
+        let mut cava = Cavacore::new(sr, 30)
+            .with_scale_mode(SpectrumScale::Absolute)
+            .with_abs_window(40.0);
+        // -60 dBFS signal: above ABS_SILENCE_FLOOR (-100 dB) but below -40 dB window.
+        let quiet: Vec<f32> = sine_wave(440.0, sr, N_BASS)
+            .into_iter()
+            .map(|s| s * 0.001)
+            .collect();
+        let bars = cava.process(&quiet);
+        assert!(
+            bars.iter().all(|b| (0.0..=1.0).contains(b)),
+            "bars must stay in [0.0, 1.0] even below -40 dB: {bars:?}"
         );
     }
 }

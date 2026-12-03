@@ -6,6 +6,7 @@
 
 use ratatui::prelude::*;
 
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 use crate::ui::widgets::Spectrum;
 
@@ -53,6 +54,7 @@ pub struct Search {
     pub rows: Vec<SearchRow>,
     pub player: MiniPlayer,
     pub spectrum: Spectrum,
+    pub language: Language,
 }
 
 impl std::fmt::Debug for Search {
@@ -87,6 +89,7 @@ impl Search {
             rows: Vec::new(),
             player: MiniPlayer::default(),
             spectrum,
+            language: Language::En,
         }
     }
 }
@@ -132,54 +135,27 @@ impl Search {
                 .fg(theme::color_from_hex(theme::GRAD_END))
                 .bold()
         };
+        let label = self.language.search_label();
         buf.set_string(
             x0,
             y,
-            Self::truncate("Search:", area.width as usize),
+            Self::truncate(label, area.width as usize),
             label_style,
         );
 
-        let x = x0.saturating_add(8);
+        let x = x0.saturating_add(label.chars().count() as u16 + 1);
         if x >= area.right() {
             return;
         }
-        let text_style = if self.input_focused {
-            Style::default()
-                .fg(theme::color_from_hex(theme::TEXT_PRIMARY))
-                .bold()
-        } else {
-            Style::default().fg(theme::color_from_hex(theme::TEXT_PRIMARY))
-        };
-        let display = if self.loading {
-            String::from("Loading…")
-        } else if self.query.is_empty() {
-            if self.input_focused {
-                String::from("type a query…")
-            } else {
-                String::from("press [/] or [f] to type…")
-            }
-        } else {
-            self.query.clone()
-        };
-        let available = (area.right() - x) as usize;
-        let text = Self::truncate(&display, available);
-        buf.set_string(x, y, text.as_str(), text_style);
-
-        if self.input_focused || !self.query.is_empty() {
-            let cursor_x = x.saturating_add(text.chars().count() as u16);
-            if cursor_x < area.right() {
-                let cursor_sym = if self.input_focused { "█" } else { "|" };
-                buf.set_string(cursor_x, y, cursor_sym, label_style);
-            }
-        }
 
         let mode_hint = if self.input_focused {
-            "[EDITING: Enter/Esc]"
+            self.language.search_hint_editing()
         } else {
-            "[/ or f: Edit]"
+            self.language.search_hint_idle()
         };
         let hint_len = mode_hint.chars().count() as u16;
-        if area.width > hint_len + 28 {
+        let show_hint = area.width > hint_len + 28;
+        let right_limit = if show_hint {
             let hx = area.right().saturating_sub(hint_len);
             let hint_style = if self.input_focused {
                 Style::default()
@@ -189,6 +165,52 @@ impl Search {
                 Style::default().fg(theme::color_from_hex(theme::TEXT_SECONDARY))
             };
             buf.set_string(hx, y, mode_hint, hint_style);
+            hx.saturating_sub(1)
+        } else {
+            area.right()
+        };
+
+        let text_style = if self.input_focused {
+            Style::default()
+                .fg(theme::color_from_hex(theme::TEXT_PRIMARY))
+                .bold()
+        } else {
+            Style::default().fg(theme::color_from_hex(theme::TEXT_PRIMARY))
+        };
+        let available = right_limit.saturating_sub(x) as usize;
+        if available == 0 {
+            return;
+        }
+
+        let display = if self.loading {
+            String::from(self.language.loading())
+        } else if self.query.is_empty() {
+            if self.input_focused {
+                String::from(self.language.search_placeholder_focused())
+            } else {
+                String::from(self.language.search_placeholder_unfocused())
+            }
+        } else {
+            let chars: Vec<char> = self.query.chars().collect();
+            let text_cap = available.saturating_sub(1).max(1);
+            if chars.len() > text_cap {
+                let tail: String = chars[chars.len() - text_cap.saturating_sub(1)..]
+                    .iter()
+                    .collect();
+                format!("…{tail}")
+            } else {
+                self.query.clone()
+            }
+        };
+        let text = Self::truncate(&display, available);
+        buf.set_string(x, y, text.as_str(), text_style);
+
+        if self.input_focused || !self.query.is_empty() {
+            let cursor_x = x.saturating_add(text.chars().count() as u16);
+            if cursor_x < right_limit {
+                let cursor_sym = if self.input_focused { "█" } else { "|" };
+                buf.set_string(cursor_x, y, cursor_sym, label_style);
+            }
         }
     }
 
@@ -203,18 +225,61 @@ impl Search {
         if row_start >= row_end || width == 0 {
             return;
         }
-        let col1_w = width / 3;
-        let col2_w = width / 3;
-        let col3_w = width.saturating_sub(col1_w + col2_w);
+        let show_meta = width >= 48;
+        let time_w = if show_meta { 6u16 } else { 0u16 };
+        let heart_w = if show_meta { 2u16 } else { 0u16 };
+        let rest = width.saturating_sub(time_w + heart_w);
+        let col1_w = (rest * 28) / 100;
+        let col2_w = (rest * 30) / 100;
+        let col3_w = rest.saturating_sub(col1_w + col2_w);
         let col1_x = area.x;
         let col2_x = col1_x + col1_w;
         let col3_x = col2_x + col2_w;
+        let time_x = col3_x + col3_w;
+        let heart_x = time_x + time_w;
+
+        let (h_art, h_alb, h_trk) = match self.language {
+            Language::En => ("ARTISTS", "ALBUMS", "TRACKS"),
+            Language::Ru => ("АРТИСТЫ", "АЛЬБОМЫ", "ТРЕКИ"),
+        };
 
         let y = row_start;
         if y < row_end && y < area.bottom() {
-            self.draw_header_cell(buf, area, col1_x, y, "ARTISTS", col1_w as usize);
-            self.draw_header_cell(buf, area, col2_x, y, "ALBUMS", col2_w as usize);
-            self.draw_header_cell(buf, area, col3_x, y, "TRACKS", col3_w as usize);
+            self.draw_header_cell(
+                buf,
+                area,
+                col1_x,
+                y,
+                h_art,
+                col1_w.saturating_sub(1) as usize,
+            );
+            self.draw_header_cell(
+                buf,
+                area,
+                col2_x,
+                y,
+                h_alb,
+                col2_w.saturating_sub(1) as usize,
+            );
+            self.draw_header_cell(
+                buf,
+                area,
+                col3_x,
+                y,
+                h_trk,
+                col3_w.saturating_sub(1) as usize,
+            );
+            if show_meta {
+                self.draw_header_cell(
+                    buf,
+                    area,
+                    time_x,
+                    y,
+                    self.language.col_time(),
+                    time_w.saturating_sub(1) as usize,
+                );
+                self.draw_header_cell(buf, area, heart_x, y, "♥", heart_w as usize);
+            }
         }
 
         if self.loading || self.rows.is_empty() {
@@ -240,9 +305,54 @@ impl Search {
             }
             let row = &self.rows[i];
             let sel = self.selected == i;
-            self.draw_row_cell(buf, area, col1_x, y, &row.artist, col1_w as usize, sel);
-            self.draw_row_cell(buf, area, col2_x, y, &row.album, col2_w as usize, sel);
-            self.draw_row_cell(buf, area, col3_x, y, &row.track, col3_w as usize, sel);
+            self.draw_row_cell(
+                buf,
+                area,
+                col1_x,
+                y,
+                &row.artist,
+                col1_w.saturating_sub(1).max(1) as usize,
+                sel,
+            );
+            self.draw_row_cell(
+                buf,
+                area,
+                col2_x,
+                y,
+                &row.album,
+                col2_w.saturating_sub(1).max(1) as usize,
+                sel,
+            );
+            self.draw_row_cell(
+                buf,
+                area,
+                col3_x,
+                y,
+                &row.track,
+                col3_w.saturating_sub(1).max(1) as usize,
+                sel,
+            );
+            if show_meta {
+                self.draw_row_cell(
+                    buf,
+                    area,
+                    time_x,
+                    y,
+                    &row.time,
+                    time_w.saturating_sub(1) as usize,
+                    sel,
+                );
+                if row.favorite && heart_x < area.right() && y < area.bottom() {
+                    let style = if sel {
+                        Style::default()
+                            .fg(theme::color_from_hex(theme::GRAD_START))
+                            .bold()
+                    } else {
+                        Style::default().fg(theme::color_from_hex(theme::GRAD_START))
+                    };
+                    buf.set_string(heart_x, y, "♥", style);
+                }
+            }
         }
     }
 
@@ -294,9 +404,9 @@ impl Search {
         }
         let style = Style::default().fg(theme::color_from_hex(theme::TEXT_SECONDARY));
         let msg = if self.loading {
-            "Loading…"
+            self.language.loading()
         } else {
-            "No results"
+            self.language.search_no_results()
         };
         let msg_w = msg.chars().count() as u16;
         let start_x = area.x + area.width.saturating_sub(msg_w) / 2;
@@ -340,6 +450,7 @@ mod tests {
             ],
             player: MiniPlayer::default(),
             spectrum,
+            language: Language::En,
         }
     }
 
@@ -380,8 +491,12 @@ mod tests {
         assert!(row_has(&terminal, 1, "ARTISTS"));
         assert!(row_has(&terminal, 1, "ALBUMS"));
         assert!(row_has(&terminal, 1, "TRACKS"));
+        assert!(row_has(&terminal, 1, "TIME"));
+        assert!(row_has(&terminal, 1, "♥"));
         assert!(row_has(&terminal, 2, "Queen"));
         assert!(row_has(&terminal, 2, "Bohemian Rhapsody"));
+        assert!(row_has(&terminal, 2, "5:55"));
+        assert!(row_has(&terminal, 2, "♥"));
     }
 
     #[test]
